@@ -20,8 +20,6 @@ It reads room temperature and humidity from **IKEA TIMMERFLOTTE** sensors and sw
 
 *(The screenshots come from `--demo` mode, which uses fake data.)*
 
-**Project page:** [`docs/index.html`](docs/index.html) is a short write-up with a shopping list ("How I heat my house for under €500"). To publish it, replace `YOUR-NAME` in that file with your GitHub username, then enable GitHub Pages under *Settings → Pages → Deploy from a branch → `main` / `/docs`*.
-
 ## Features
 
 - **Per-room targets**: tap a card, then `−` / `+` in steps of 0.5 °C. Settings survive restarts.
