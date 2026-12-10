@@ -120,53 +120,86 @@ MAX_TEMP = float(CFG.get("max_temp", 25.0))       # highest target selectable in
 AWAY_TEMP = float(CFG.get("away_temp", 14.0))     # target for every room in away mode
 # In away mode, also heat rooms you switched off in the UI (frost protection)? Set false to keep them off.
 AWAY_INCLUDES_DISABLED = bool(CFG.get("away_includes_disabled_rooms", True))
-# Off-peak hours (e.g. French "heures creuses"), as [["20:45", "04:45"]]. When set, away mode heats to
-# AWAY_TEMP only inside these windows; outside them it only keeps rooms above AWAY_PEAK_TEMP (frost floor).
-OFFPEAK_RAW = CFG.get("offpeak_hours") or []
+# Off-peak hours (e.g. French "heures creuses"). When set, away mode heats to AWAY_TEMP only inside
+# these windows; outside them it only keeps rooms above AWAY_PEAK_TEMP (frost floor). Two forms:
+#   all year:  [["20:50", "04:50"]]
+#   seasonal:  [{"from": "11-01", "to": "03-31", "windows": [["20:50", "04:50"]]},
+#               {"from": "04-01", "to": "10-31", "windows": [["23:50", "04:50"], ["14:20", "17:20"]]}]
 AWAY_PEAK_TEMP = float(CFG.get("away_peak_temp", 8.0))
 # Maximum number of heaters on at the same time (0 = no limit). Protects your main breaker.
 MAX_HEATERS_ON = int(CFG.get("max_heaters_on", 0))
 
 
-def _parse_windows(raw):
-    windows = []
+def _hm(text):
+    hours, minutes = text.split(":")
+    return int(hours) * 60 + int(minutes)
+
+
+def _parse_schedules(raw):
+    schedules = []
     try:
-        for start, end in raw:
-            sh, sm = (int(x) for x in start.split(":"))
-            eh, em = (int(x) for x in end.split(":"))
-            windows.append((sh * 60 + sm, eh * 60 + em))
-    except (ValueError, TypeError):
-        sys.exit('config.json: "offpeak_hours" must look like [["20:45", "04:45"]]')
-    return windows
+        if raw and isinstance(raw[0], list):   # simple form: one set of windows for the whole year
+            raw = [{"windows": raw}]
+        for entry in raw or []:
+            season = None
+            if entry.get("from") or entry.get("to"):
+                season = (tuple(int(x) for x in entry["from"].split("-")),
+                          tuple(int(x) for x in entry["to"].split("-")))   # (month, day) pairs
+            schedules.append({
+                "season": season,
+                "windows": [(_hm(a), _hm(b)) for a, b in entry["windows"]],
+                "text": ", ".join(f"{a}–{b}" for a, b in entry["windows"]),
+            })
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError):
+        sys.exit('config.json: "offpeak_hours" must look like [["20:50", "04:50"]] or a list of '
+                 '{"from": "11-01", "to": "03-31", "windows": [["20:50", "04:50"]]}')
+    return schedules
 
 
-OFFPEAK = _parse_windows(OFFPEAK_RAW)
+OFFPEAK_SCHEDULES = _parse_schedules(CFG.get("offpeak_hours"))
+
+
+def active_schedule(now=None):
+    """The off-peak schedule that applies on this date, or None."""
+    now = now or datetime.now()
+    today = (now.month, now.day)
+    for sch in OFFPEAK_SCHEDULES:
+        if sch["season"] is None:
+            return sch
+        first, last = sch["season"]
+        if (first <= today <= last) if first <= last else (today >= first or today <= last):
+            return sch
+    return None
 
 
 def in_offpeak(now=None):
     """True if the (local) time falls in an off-peak window. Windows may cross midnight."""
     now = now or datetime.now()
-    m = now.hour * 60 + now.minute
-    for start, end in OFFPEAK:
+    sch = active_schedule(now)
+    if not sch:
+        return False
+    minute = now.hour * 60 + now.minute
+    for start, end in sch["windows"]:
         if start <= end:
-            if start <= m < end:
+            if start <= minute < end:
                 return True
-        elif m >= start or m < end:
+        elif minute >= start or minute < end:
             return True
     return False
 
 
 def away_target():
     """Target temperature for every room while away mode is on."""
-    if OFFPEAK and not in_offpeak():
+    if OFFPEAK_SCHEDULES and not in_offpeak():
         return AWAY_PEAK_TEMP
     return AWAY_TEMP
 
 
 def away_text():
-    if OFFPEAK_RAW:
-        hours = ", ".join(f"{a}–{b}" for a, b in OFFPEAK_RAW)
-        return tr("away_bar_offpeak", temp=f"{AWAY_TEMP:g}", low=f"{AWAY_PEAK_TEMP:g}", hours=hours)
+    if OFFPEAK_SCHEDULES:
+        sch = active_schedule()
+        return tr("away_bar_offpeak", temp=f"{AWAY_TEMP:g}", low=f"{AWAY_PEAK_TEMP:g}",
+                  hours=sch["text"] if sch else "–")
     return tr("away_bar", temp=f"{AWAY_TEMP:g}")
 CHECK_INTERVAL = int(CFG.get("check_interval", 15))   # seconds between checks
 HYSTERESIS = float(CFG.get("hysteresis", 0.5))    # on below target-0.5, off above target+0.5

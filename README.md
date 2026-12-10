@@ -151,7 +151,7 @@ journalctl -u thermostat -f        # follow the log
 | `outdoor_sensor` | none | Sensor ID shown next to the title (display only, never controls heating). |
 | `away_temp` | `14.0` | Target for every room in away mode. |
 | `away_includes_disabled_rooms` | `true` | Whether away mode also heats rooms you switched off (frost protection). |
-| `offpeak_hours` | none | Off-peak windows as `[["20:45", "04:45"]]` (local time, may cross midnight). See below. |
+| `offpeak_hours` | none | Off-peak windows, optionally per season (local time, may cross midnight). See below. |
 | `away_peak_temp` | `8.0` | Frost floor in away mode outside the off-peak windows. |
 | `max_heaters_on` | `0` | Maximum heaters on at the same time (`0` = no limit). Protects your main breaker. |
 | `check_interval` | `15` | Seconds between checks. A change in the web UI is applied immediately. |
@@ -177,8 +177,17 @@ Targets and on/off switches set in the web UI are stored in `settings.json`, key
 If your electricity is cheaper at night (in France: *heures creuses*), set the windows in `config.json`:
 
 ```json
-"offpeak_hours": [["20:45", "04:45"]],
+"offpeak_hours": [["20:50", "04:50"]],
 "away_peak_temp": 8.0
+```
+
+If the hours change with the season, give one entry per season (`from` and `to` are `MM-DD`, and a range may wrap around the new year). This example is the French *Enedis* layout with different winter and summer hours:
+
+```json
+"offpeak_hours": [
+  { "from": "11-01", "to": "03-31", "windows": [["20:50", "04:50"]] },
+  { "from": "04-01", "to": "10-31", "windows": [["23:50", "04:50"], ["14:20", "17:20"]] }
+]
 ```
 
 While away mode is on, rooms are heated towards `away_temp` (14 °C) only **inside** those windows. Outside them, heating only starts if a room falls below `away_peak_temp`, as frost protection. Set that to `5` to allow almost no daytime heating, or to the same value as `away_temp` to switch the feature off in practice. Normal mode is not affected.

@@ -144,8 +144,7 @@ class OffPeakTests(unittest.TestCase):
         t.AWAY["on"] = True
         t.STATE.clear(); t.LAST_LOG.clear(); t.WAITING.clear(); t.ROOM_FAILS.clear()
         self.calls = []
-        for p in (mock.patch.object(t, "OFFPEAK", [(20 * 60 + 45, 4 * 60 + 45)]),
-                  mock.patch.object(t, "OFFPEAK_RAW", [["20:45", "04:45"]]),
+        for p in (mock.patch.object(t, "OFFPEAK_SCHEDULES", t._parse_schedules([["20:45", "04:45"]])),
                   mock.patch.object(t, "AWAY_PEAK_TEMP", 8.0),
                   mock.patch.object(t, "api", self.fake_api),
                   mock.patch.object(t, "send_mail", lambda s, b: None)):
@@ -184,6 +183,39 @@ class OffPeakTests(unittest.TestCase):
         with mock.patch.object(t, "MAX_HEATERS_ON", 1), mock.patch.object(t, "in_offpeak", lambda now=None: True):
             t.run_once(set())
         self.assertEqual(self.calls, [("/devices/p1_1", True)])   # the second room waits
+
+
+class SeasonalOffPeakTests(unittest.TestCase):
+    SEASONAL = [
+        {"from": "11-01", "to": "03-31", "windows": [["20:50", "04:50"]]},
+        {"from": "04-01", "to": "10-31", "windows": [["23:50", "04:50"], ["14:20", "17:20"]]},
+    ]
+
+    def check(self, month, day, hour, minute):
+        with mock.patch.object(t, "OFFPEAK_SCHEDULES", t._parse_schedules(self.SEASONAL)):
+            return t.in_offpeak(datetime(2026, month, day, hour, minute))
+
+    def test_winter_window(self):
+        self.assertTrue(self.check(12, 10, 21, 0))
+        self.assertFalse(self.check(12, 10, 20, 49))
+        self.assertTrue(self.check(1, 15, 3, 0))
+        self.assertFalse(self.check(12, 10, 15, 0))      # the summer afternoon window does not apply
+
+    def test_summer_windows(self):
+        self.assertTrue(self.check(7, 15, 15, 0))        # 14:20-17:20
+        self.assertTrue(self.check(7, 15, 23, 55))
+        self.assertFalse(self.check(7, 15, 21, 0))       # winter evening window does not apply
+
+    def test_season_boundaries(self):
+        self.assertTrue(self.check(3, 31, 22, 0))
+        self.assertFalse(self.check(4, 1, 22, 0))        # summer: starts 23:50
+        self.assertFalse(self.check(10, 31, 22, 0))
+        self.assertTrue(self.check(11, 1, 22, 0))
+
+    def test_simple_form_applies_all_year(self):
+        with mock.patch.object(t, "OFFPEAK_SCHEDULES", t._parse_schedules([["20:45", "04:45"]])):
+            self.assertTrue(t.in_offpeak(datetime(2026, 7, 1, 22, 0)))
+            self.assertTrue(t.in_offpeak(datetime(2026, 12, 1, 22, 0)))
 
 
 class ListDevicesTests(unittest.TestCase):
