@@ -74,7 +74,7 @@ Every 15 seconds the script reads all devices from the hub. For each room it com
 ### 1. Try the interface without any hardware
 
 ```bash
-git clone https://github.com/<you>/dirigera-thermostat.git
+git clone https://github.com/lucille-bellepleure/dirigera-thermostat.git
 cd dirigera-thermostat
 python3 thermostat.py --demo
 ```
