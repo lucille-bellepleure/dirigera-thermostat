@@ -55,12 +55,14 @@ DRY_RUN = "--dry-run" in sys.argv
 STRINGS = {
     "en": {
         "away_bar": "Away mode: all rooms at {temp}°",
+        "away_bar_offpeak": "Away mode: {temp}° during off-peak hours ({hours}), otherwise {low}° minimum",
         "away_btn": "Away mode", "lower": "Lower", "higher": "Higher",
         "heat_off": "Turn heating off", "heat_on": "Turn heating on",
         "problem": "Problem", "updated": "Updated", "no_conn": "No connection to the Pi",
         "p_missing": "sensor not found in the hub", "p_unreachable": "sensor unreachable",
         "p_notemp": "no temperature available", "p_stale": "sensor silent for {min} min",
         "p_plug": "plug unreachable", "p_switch": "error while switching: {err}",
+        "p_wait": "waiting: at most {n} heaters at a time",
         "m_problem_s": "Heating {name}: problem",
         "m_problem_b": "{name}: {problem}. Heating was switched off if possible.",
         "m_ok_s": "Heating {name}: back to normal", "m_ok_b": "{name} is working normally again.",
@@ -72,12 +74,14 @@ STRINGS = {
     },
     "nl": {
         "away_bar": "Weg-modus: alle kamers op {temp}°",
+        "away_bar_offpeak": "Weg-modus: {temp}° in de daluren ({hours}), anders minimaal {low}°",
         "away_btn": "Weg-modus", "lower": "Lager", "higher": "Hoger",
         "heat_off": "Verwarming uitzetten", "heat_on": "Verwarming aanzetten",
         "problem": "Probleem", "updated": "Bijgewerkt", "no_conn": "Geen verbinding met de Pi",
         "p_missing": "sensor niet gevonden in de hub", "p_unreachable": "sensor niet bereikbaar",
         "p_notemp": "geen temperatuur beschikbaar", "p_stale": "sensor al {min} min stil",
         "p_plug": "stekker niet bereikbaar", "p_switch": "fout bij schakelen: {err}",
+        "p_wait": "wacht: maximaal {n} verwarmingen tegelijk",
         "m_problem_s": "Verwarming {name}: probleem",
         "m_problem_b": "{name}: {problem}. Verwarming is uit gezet indien mogelijk.",
         "m_ok_s": "Verwarming {name}: weer in orde", "m_ok_b": "{name} werkt weer normaal.",
@@ -116,6 +120,54 @@ MAX_TEMP = float(CFG.get("max_temp", 25.0))       # highest target selectable in
 AWAY_TEMP = float(CFG.get("away_temp", 14.0))     # target for every room in away mode
 # In away mode, also heat rooms you switched off in the UI (frost protection)? Set false to keep them off.
 AWAY_INCLUDES_DISABLED = bool(CFG.get("away_includes_disabled_rooms", True))
+# Off-peak hours (e.g. French "heures creuses"), as [["20:45", "04:45"]]. When set, away mode heats to
+# AWAY_TEMP only inside these windows; outside them it only keeps rooms above AWAY_PEAK_TEMP (frost floor).
+OFFPEAK_RAW = CFG.get("offpeak_hours") or []
+AWAY_PEAK_TEMP = float(CFG.get("away_peak_temp", 8.0))
+# Maximum number of heaters on at the same time (0 = no limit). Protects your main breaker.
+MAX_HEATERS_ON = int(CFG.get("max_heaters_on", 0))
+
+
+def _parse_windows(raw):
+    windows = []
+    try:
+        for start, end in raw:
+            sh, sm = (int(x) for x in start.split(":"))
+            eh, em = (int(x) for x in end.split(":"))
+            windows.append((sh * 60 + sm, eh * 60 + em))
+    except (ValueError, TypeError):
+        sys.exit('config.json: "offpeak_hours" must look like [["20:45", "04:45"]]')
+    return windows
+
+
+OFFPEAK = _parse_windows(OFFPEAK_RAW)
+
+
+def in_offpeak(now=None):
+    """True if the (local) time falls in an off-peak window. Windows may cross midnight."""
+    now = now or datetime.now()
+    m = now.hour * 60 + now.minute
+    for start, end in OFFPEAK:
+        if start <= end:
+            if start <= m < end:
+                return True
+        elif m >= start or m < end:
+            return True
+    return False
+
+
+def away_target():
+    """Target temperature for every room while away mode is on."""
+    if OFFPEAK and not in_offpeak():
+        return AWAY_PEAK_TEMP
+    return AWAY_TEMP
+
+
+def away_text():
+    if OFFPEAK_RAW:
+        hours = ", ".join(f"{a}–{b}" for a, b in OFFPEAK_RAW)
+        return tr("away_bar_offpeak", temp=f"{AWAY_TEMP:g}", low=f"{AWAY_PEAK_TEMP:g}", hours=hours)
+    return tr("away_bar", temp=f"{AWAY_TEMP:g}")
 CHECK_INTERVAL = int(CFG.get("check_interval", 15))   # seconds between checks
 HYSTERESIS = float(CFG.get("hysteresis", 0.5))    # on below target-0.5, off above target+0.5
 STALE_MINUTES = int(CFG.get("stale_minutes", 120))    # sensor silent longer than this = not trusted
@@ -158,6 +210,7 @@ STATE = {}                 # room name -> last measured state
 AWAY = {"on": False}       # away mode: all rooms at AWAY_TEMP
 OUTDOOR = {"temp": None, "humidity": None}
 ROOM_FAILS = {}            # room name -> consecutive rounds with an error
+WAITING = set()         # rooms waiting because of max_heaters_on
 LAST_LOG = {}              # room name -> last logged (temp, target, heater) to avoid log spam
 
 
@@ -264,14 +317,14 @@ def sensor_problem(dev):
 
 
 # ---------- thermostat ----------
-def control_room(room, devices, alerted):
+def control_room(room, devices, alerted, limit=None):
     """Controls one room. An error here stops only this room, not the rest."""
     name = room["name"]
     with LOCK:
         cfg = dict(SETTINGS[name])
         away = AWAY["on"]
     if away:
-        cfg["target"] = AWAY_TEMP
+        cfg["target"] = away_target()
         if AWAY_INCLUDES_DISABLED:
             cfg["enabled"] = True
 
@@ -325,6 +378,19 @@ def control_room(room, devices, alerted):
     else:
         want = is_on   # inside the margin: leave as is
 
+    # Cap on simultaneous heaters (protects the main breaker): extra rooms wait their turn.
+    if want and not is_on and limit is not None:
+        if limit["free"] <= 0:
+            want = False
+            if name not in WAITING:
+                WAITING.add(name)
+                log(f"{name}: waiting, at most {MAX_HEATERS_ON} heaters on at a time")
+        else:
+            limit["free"] -= 1
+            WAITING.discard(name)
+    else:
+        WAITING.discard(name)
+
     snapshot = (round(temp, 1), target, is_on)
     if LAST_LOG.get(name) != snapshot:   # log only when something changed
         LAST_LOG[name] = snapshot
@@ -339,6 +405,12 @@ def run_once(alerted):
     # If this fails the hub itself is unreachable: thermostat_loop handles that.
     devices = {d["id"]: d for d in api("GET", "/devices")}
 
+    limit = None
+    if MAX_HEATERS_ON > 0:
+        running = sum(1 for r in ROOMS
+                      if (devices.get(r["heater"]) or {}).get("attributes", {}).get("isOn"))
+        limit = {"free": MAX_HEATERS_ON - running}
+
     if OUTDOOR_SENSOR:
         out_sensor = devices.get(OUTDOOR_SENSOR)
         out_hum = devices.get(OUTDOOR_SENSOR.rsplit("_", 1)[0] + "_2")
@@ -352,7 +424,7 @@ def run_once(alerted):
     for room in ROOMS:
         name = room["name"]
         try:
-            control_room(room, devices, alerted)
+            control_room(room, devices, alerted, limit)
             if ROOM_FAILS.get(name, 0) >= ROOM_FAIL_MAIL_AFTER:
                 send_mail(tr("m_ok_s", name=name), tr("m_fixed_b", name=name))
             ROOM_FAILS[name] = 0
@@ -402,7 +474,7 @@ def demo_loop():
             for i, room in enumerate(ROOMS):
                 s = SETTINGS[room["name"]]
                 enabled = s["enabled"] or (away and AWAY_INCLUDES_DISABLED)
-                goal = AWAY_TEMP if away else s["target"]
+                goal = away_target() if away else s["target"]
                 temp = DEMO_TEMPS[i % len(DEMO_TEMPS)]
                 on = enabled and temp < goal
                 STATE.setdefault(room["name"], {}).update(
@@ -643,6 +715,7 @@ async function load() {
     const w = j.total_power || 0;
     document.getElementById("power").textContent =
       "⚡ " + (w >= 1000 ? (w / 1000).toFixed(1).replace(".", ",") + " kW" : Math.round(w) + " W");
+    if (j.away_text) document.getElementById("awaybar").textContent = j.away_text;
     const o = j.outdoor;
     document.getElementById("outdoor").textContent =
       (o && o.temp != null)
@@ -705,12 +778,12 @@ def status_payload():
                 "power": (st.get("power") or 0) if st.get("heater_on") else 0,
             })
         total = sum(r["power"] for r in out)
-        return {"away": AWAY["on"], "outdoor": dict(OUTDOOR), "total_power": total, "rooms": out}
+        return {"away": AWAY["on"], "outdoor": dict(OUTDOOR), "total_power": total, "away_text": away_text(), "rooms": out}
 
 
 def render_page():
     return (PAGE.replace("__T__", json.dumps(TEXT))
-                .replace("__AWAYBAR__", html.escape(tr("away_bar", temp=f"{AWAY_TEMP:g}")))
+                .replace("__AWAYBAR__", html.escape(away_text()))
                 .replace("__TITLE__", html.escape(TITLE))
                 .replace("__LANG__", LANG)
                 .replace("__MIN__", str(MIN_TEMP))

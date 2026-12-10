@@ -20,13 +20,15 @@ It reads room temperature and humidity from **IKEA TIMMERFLOTTE** sensors and sw
 
 *(The screenshots come from `--demo` mode, which uses fake data.)*
 
+**Project page:** [`docs/index.html`](docs/index.html) is a short write-up with a shopping list ("How I heat my house for under €500"). To publish it, replace `YOUR-NAME` in that file with your GitHub username, then enable GitHub Pages under *Settings → Pages → Deploy from a branch → `main` / `/docs`*.
+
 ## Features
 
 - **Per-room targets**: tap a card, then `−` / `+` in steps of 0.5 °C. Settings survive restarts.
 - **Live temperature and humidity** per room, plus an optional **outdoor sensor** next to the title.
 - **Heating indicator**: a card turns amber while its heater is on.
 - **Total power draw** (⚡ in watts or kW), if your plugs have energy metering.
-- **Away mode**: one button sets every room to a frost-protection temperature (14 °C by default). Tap again to go back to your own targets.
+- **Away mode**: one button sets every room to a frost-protection temperature (14 °C by default). Tap again to go back to your own targets. Optionally it heats only during your **off-peak hours** (heures creuses).
 - **Per-room on/off** switch.
 - **Fail-safe**: a silent, unreachable or broken sensor or plug switches that room's heating **off** and sends an e-mail (optional).
 - **One room failing never stops the others.**
@@ -74,7 +76,7 @@ Every 15 seconds the script reads all devices from the hub. For each room it com
 ### 1. Try the interface without any hardware
 
 ```bash
-git clone https://github.com/lucille-bellepleure/dirigera-thermostat.git
+git clone https://github.com/<you>/dirigera-thermostat.git
 cd dirigera-thermostat
 python3 thermostat.py --demo
 ```
@@ -149,6 +151,9 @@ journalctl -u thermostat -f        # follow the log
 | `outdoor_sensor` | none | Sensor ID shown next to the title (display only, never controls heating). |
 | `away_temp` | `14.0` | Target for every room in away mode. |
 | `away_includes_disabled_rooms` | `true` | Whether away mode also heats rooms you switched off (frost protection). |
+| `offpeak_hours` | none | Off-peak windows as `[["20:45", "04:45"]]` (local time, may cross midnight). See below. |
+| `away_peak_temp` | `8.0` | Frost floor in away mode outside the off-peak windows. |
+| `max_heaters_on` | `0` | Maximum heaters on at the same time (`0` = no limit). Protects your main breaker. |
 | `check_interval` | `15` | Seconds between checks. A change in the web UI is applied immediately. |
 | `hysteresis` | `0.5` | On below `target − h`, off above `target + h`. |
 | `stale_minutes` | `120` | A sensor silent for longer than this is distrusted (fail-safe). |
@@ -166,6 +171,23 @@ journalctl -u thermostat -f        # follow the log
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `MAIL_TO` | Optional e-mail alerts. For Gmail use an app password. Leave `SMTP_USER` empty to disable mail. |
 
 Targets and on/off switches set in the web UI are stored in `settings.json`, keyed by **room name**. Renaming a room therefore resets it to the `target` from `config.json`.
+
+## Off-peak hours in away mode
+
+If your electricity is cheaper at night (in France: *heures creuses*), set the windows in `config.json`:
+
+```json
+"offpeak_hours": [["20:45", "04:45"]],
+"away_peak_temp": 8.0
+```
+
+While away mode is on, rooms are heated towards `away_temp` (14 °C) only **inside** those windows. Outside them, heating only starts if a room falls below `away_peak_temp`, as frost protection. Set that to `5` to allow almost no daytime heating, or to the same value as `away_temp` to switch the feature off in practice. Normal mode is not affected.
+
+Notes:
+
+- Use the hours from your meter or your supplier's app. They differ per contract and region.
+- The Pi's clock decides. Check it with `timedatectl` and set your time zone if needed (`sudo timedatectl set-timezone Europe/Paris`).
+- When an off-peak window opens, every cold room wants to heat at once. With 2000 W heaters that is a lot: seven of them is 14 kW, more than most households can draw. Set **`max_heaters_on`** (subscribed power in W divided by heater power, rounded down, minus what the rest of the house needs). Extra rooms then wait their turn.
 
 ## Remote access
 

@@ -27,9 +27,9 @@ def devices(sid, pid, temp, on, reachable=True, last_seen=NOW, watts=1000):
     return {
         sid: {"id": sid, "isReachable": reachable, "lastSeen": last_seen,
               "attributes": {"currentTemperature": temp}},
-        sid.rsplit("_", 1)[0] + "_2": {"attributes": {"currentRH": 50}},
+        sid.rsplit("_", 1)[0] + "_2": {"id": sid.rsplit("_", 1)[0] + "_2", "attributes": {"currentRH": 50}},
         pid: {"id": pid, "isReachable": True, "attributes": {"isOn": on}},
-        pid.rsplit("_", 1)[0] + "_2": {"attributes": {"currentActivePower": watts}},
+        pid.rsplit("_", 1)[0] + "_2": {"id": pid.rsplit("_", 1)[0] + "_2", "attributes": {"currentActivePower": watts}},
     }
 
 
@@ -119,7 +119,7 @@ class ThermostatTests(unittest.TestCase):
     def test_one_failing_room_does_not_stop_the_others(self):
         seen = []
 
-        def fake_control(room, devs, alerted):
+        def fake_control(room, devs, alerted, limit=None):
             if room["name"] == "A":
                 raise RuntimeError("boom")
             seen.append(room["name"])
@@ -134,6 +134,56 @@ class ThermostatTests(unittest.TestCase):
         self.assertEqual(t.clamp_target(18.3), 18.5)
         self.assertEqual(t.clamp_target(99), t.MAX_TEMP)
         self.assertEqual(t.clamp_target(-5), t.MIN_TEMP)
+
+
+class OffPeakTests(unittest.TestCase):
+    def setUp(self):
+        t.ROOMS[:] = [dict(ROOM_A), dict(ROOM_B)]
+        t.SETTINGS.clear()
+        t.SETTINGS.update({"A": {"target": 18.0, "enabled": True}, "B": {"target": 18.0, "enabled": True}})
+        t.AWAY["on"] = True
+        t.STATE.clear(); t.LAST_LOG.clear(); t.WAITING.clear(); t.ROOM_FAILS.clear()
+        self.calls = []
+        for p in (mock.patch.object(t, "OFFPEAK", [(20 * 60 + 45, 4 * 60 + 45)]),
+                  mock.patch.object(t, "OFFPEAK_RAW", [["20:45", "04:45"]]),
+                  mock.patch.object(t, "AWAY_PEAK_TEMP", 8.0),
+                  mock.patch.object(t, "api", self.fake_api),
+                  mock.patch.object(t, "send_mail", lambda s, b: None)):
+            p.start(); self.addCleanup(p.stop)
+
+    def fake_api(self, method, path, body=None):
+        if method == "GET":
+            return list(self.devs.values())
+        self.calls.append((path, body[0]["attributes"]["isOn"]))
+
+    def test_window_crossing_midnight(self):
+        d = lambda h, m: datetime(2026, 12, 10, h, m)
+        self.assertTrue(t.in_offpeak(d(22, 0)))
+        self.assertTrue(t.in_offpeak(d(3, 0)))
+        self.assertTrue(t.in_offpeak(d(20, 45)))
+        self.assertFalse(t.in_offpeak(d(4, 45)))
+        self.assertFalse(t.in_offpeak(d(12, 0)))
+
+    def test_away_heats_to_full_target_only_in_offpeak(self):
+        self.devs = devices("s1_1", "p1_1", 11.0, False)
+        with mock.patch.object(t, "in_offpeak", lambda now=None: False):
+            t.control_room(ROOM_A, self.devs, set())
+        self.assertEqual(self.calls, [])                     # peak: 11° is above the 8° floor
+        with mock.patch.object(t, "in_offpeak", lambda now=None: True):
+            t.control_room(ROOM_A, self.devs, set())
+        self.assertEqual(self.calls, [("/devices/p1_1", True)])   # off-peak: heat towards 14°
+
+    def test_frost_floor_still_heats_at_peak(self):
+        self.devs = devices("s1_1", "p1_1", 7.0, False)
+        with mock.patch.object(t, "in_offpeak", lambda now=None: False):
+            t.control_room(ROOM_A, self.devs, set())
+        self.assertEqual(self.calls, [("/devices/p1_1", True)])
+
+    def test_max_heaters_on_makes_rooms_wait(self):
+        self.devs = {**devices("s1_1", "p1_1", 10.0, False), **devices("s2_1", "p2_1", 10.0, False)}
+        with mock.patch.object(t, "MAX_HEATERS_ON", 1), mock.patch.object(t, "in_offpeak", lambda now=None: True):
+            t.run_once(set())
+        self.assertEqual(self.calls, [("/devices/p1_1", True)])   # the second room waits
 
 
 class ListDevicesTests(unittest.TestCase):
