@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""
+dirigera-thermostat: a per-room thermostat for the IKEA DIRIGERA hub,
+with a small web interface. Standard library only, no pip install needed.
+
+  python3 thermostat.py --demo      -> web UI with fake data (no hub needed)
+  python3 thermostat.py --dry-run   -> one round, logs what it would do, switches nothing
+  python3 thermostat.py             -> real thermostat loop + web UI (default port 8080)
+
+Rooms, device IDs and options live in config.json (see config.example.json).
+Secrets (hub IP, mail account) live in .env (see .env.example).
+Targets and switches set in the web UI are stored in settings.json.
+
+Safety: if a sensor or plug is unreachable or stale, the heating for that room
+is switched OFF and you get an e-mail. An error in one room never stops the others.
+The web UI has NO authentication: only expose it on your own network or VPN.
+"""
+import html
+import json
+import os
+import smtplib
+import socket
+import ssl
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def load_env_file(path):
+    """Reads KEY=VALUE lines from a .env file. Real environment variables win."""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    except FileNotFoundError:
+        pass
+
+
+load_env_file(os.path.join(BASE_DIR, ".env"))
+
+DEMO = "--demo" in sys.argv
+DRY_RUN = "--dry-run" in sys.argv
+
+# ---------- texts (UI and e-mails) ----------
+STRINGS = {
+    "en": {
+        "away_bar": "Away mode: all rooms at {temp}°",
+        "away_btn": "Away mode", "lower": "Lower", "higher": "Higher",
+        "heat_off": "Turn heating off", "heat_on": "Turn heating on",
+        "problem": "Problem", "updated": "Updated", "no_conn": "No connection to the Pi",
+        "p_missing": "sensor not found in the hub", "p_unreachable": "sensor unreachable",
+        "p_notemp": "no temperature available", "p_stale": "sensor silent for {min} min",
+        "p_plug": "plug unreachable", "p_switch": "error while switching: {err}",
+        "m_problem_s": "Heating {name}: problem",
+        "m_problem_b": "{name}: {problem}. Heating was switched off if possible.",
+        "m_ok_s": "Heating {name}: back to normal", "m_ok_b": "{name} is working normally again.",
+        "m_hub_s": "Heating: hub unreachable",
+        "m_hub_b": "The DIRIGERA was unreachable {n} times in a row. Heaters stay in their last state.",
+        "m_fail_s": "Heating {name}: keeps failing",
+        "m_fail_b": "{name} has failed {n} rounds in a row:\n{err}\n\nThe other rooms keep running.",
+        "m_fixed_b": "{name} no longer reports errors.",
+    },
+    "nl": {
+        "away_bar": "Weg-modus: alle kamers op {temp}°",
+        "away_btn": "Weg-modus", "lower": "Lager", "higher": "Hoger",
+        "heat_off": "Verwarming uitzetten", "heat_on": "Verwarming aanzetten",
+        "problem": "Probleem", "updated": "Bijgewerkt", "no_conn": "Geen verbinding met de Pi",
+        "p_missing": "sensor niet gevonden in de hub", "p_unreachable": "sensor niet bereikbaar",
+        "p_notemp": "geen temperatuur beschikbaar", "p_stale": "sensor al {min} min stil",
+        "p_plug": "stekker niet bereikbaar", "p_switch": "fout bij schakelen: {err}",
+        "m_problem_s": "Verwarming {name}: probleem",
+        "m_problem_b": "{name}: {problem}. Verwarming is uit gezet indien mogelijk.",
+        "m_ok_s": "Verwarming {name}: weer in orde", "m_ok_b": "{name} werkt weer normaal.",
+        "m_hub_s": "Verwarming: hub niet bereikbaar",
+        "m_hub_b": "De DIRIGERA is {n} keer na elkaar niet bereikbaar. De verwarmingen blijven in hun laatste stand staan.",
+        "m_fail_s": "Verwarming {name}: blijft fouten geven",
+        "m_fail_b": "{name} geeft al {n} rondes na elkaar een fout:\n{err}\n\nDe andere kamers worden gewoon verder geregeld.",
+        "m_fixed_b": "{name} geeft geen fouten meer.",
+    },
+}
+
+
+# ---------- configuration ----------
+def load_config():
+    path = os.environ.get("THERMOSTAT_CONFIG", os.path.join(BASE_DIR, "config.json"))
+    if not os.path.exists(path):
+        example = os.path.join(BASE_DIR, "config.example.json")
+        if DEMO and os.path.exists(example):
+            path = example
+        else:
+            sys.exit(f"Config file not found: {path}\n"
+                     "Copy config.example.json to config.json and fill in your device IDs "
+                     "(tools/list_devices.py shows them).")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+CFG = load_config()
+TITLE = CFG.get("title", "Heating")
+LANG = CFG.get("language", "en") if CFG.get("language", "en") in STRINGS else "en"
+TEXT = STRINGS[LANG]
+
+WEB_PORT = int(CFG.get("web_port", 8080))
+MIN_TEMP = float(CFG.get("min_temp", 5.0))        # lowest target selectable in the UI
+MAX_TEMP = float(CFG.get("max_temp", 25.0))       # highest target selectable in the UI
+AWAY_TEMP = float(CFG.get("away_temp", 14.0))     # target for every room in away mode
+# In away mode, also heat rooms you switched off in the UI (frost protection)? Set false to keep them off.
+AWAY_INCLUDES_DISABLED = bool(CFG.get("away_includes_disabled_rooms", True))
+CHECK_INTERVAL = int(CFG.get("check_interval", 15))   # seconds between checks
+HYSTERESIS = float(CFG.get("hysteresis", 0.5))    # on below target-0.5, off above target+0.5
+STALE_MINUTES = int(CFG.get("stale_minutes", 120))    # sensor silent longer than this = not trusted
+HUB_FAIL_MAIL_AFTER = int(CFG.get("hub_fail_mail_after", 10))
+ROOM_FAIL_MAIL_AFTER = int(CFG.get("room_fail_mail_after", 10))
+OUTDOOR_SENSOR = CFG.get("outdoor_sensor")        # optional, display only
+
+ROOMS = CFG["rooms"]
+_names = [r["name"] for r in ROOMS]
+if len(set(_names)) != len(_names):
+    sys.exit("config.json: room names must be unique")
+for _r in ROOMS:
+    for _k in ("name", "sensor", "heater"):
+        if _k not in _r:
+            sys.exit(f"config.json: room {_r!r} is missing '{_k}'")
+    _r.setdefault("target", 18.0)
+
+HUB_IP = os.environ.get("DIRIGERA_IP", "")
+TOKEN_FILE = os.path.expanduser(os.environ.get("DIRIGERA_TOKEN_FILE", "~/dirigera_token"))
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
+SMTP_USER = os.environ.get("SMTP_USER", "")
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")
+MAIL_TO = os.environ.get("MAIL_TO", SMTP_USER)
+
+if DEMO:   # demo never touches the real settings file
+    SETTINGS_FILE = os.path.join(tempfile.gettempdir(), "thermostat-demo-settings.json")
+else:
+    SETTINGS_FILE = os.environ.get("THERMOSTAT_SETTINGS", os.path.join(BASE_DIR, "settings.json"))
+
+TOKEN = None   # read in main()
+CTX = ssl.create_default_context()
+CTX.check_hostname = False
+CTX.verify_mode = ssl.CERT_NONE   # the hub uses a self-signed certificate
+
+LOCK = threading.Lock()
+WAKE = threading.Event()   # lets the loop react immediately when you change something in the UI
+SETTINGS = {}              # room name -> {"target": float, "enabled": bool}
+STATE = {}                 # room name -> last measured state
+AWAY = {"on": False}       # away mode: all rooms at AWAY_TEMP
+OUTDOOR = {"temp": None, "humidity": None}
+ROOM_FAILS = {}            # room name -> consecutive rounds with an error
+LAST_LOG = {}              # room name -> last logged (temp, target, heater) to avoid log spam
+
+
+def tr(key, **kw):
+    return TEXT[key].format(**kw)
+
+
+def log(msg):
+    print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
+
+
+# ---------- settings ----------
+def clamp_target(value):
+    value = round(float(value) * 2) / 2   # steps of 0.5
+    return max(MIN_TEMP, min(MAX_TEMP, value))
+
+
+def load_settings():
+    saved = {}
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (FileNotFoundError, ValueError):
+        pass
+    for room in ROOMS:
+        s = saved.get(room["name"], {})
+        SETTINGS[room["name"]] = {
+            "target": clamp_target(s.get("target", room["target"])),
+            "enabled": bool(s.get("enabled", True)),
+        }
+    AWAY["on"] = bool(saved.get("__away__", False))
+
+
+def save_settings():
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({**SETTINGS, "__away__": AWAY["on"]}, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def set_state(name, **kw):
+    with LOCK:
+        STATE.setdefault(name, {}).update(kw, updated=time.time())
+
+
+# ---------- hub ----------
+def api(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(
+        f"https://{HUB_IP}:8443/v1{path}",
+        data=data,
+        method=method,
+        headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, context=CTX, timeout=15) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw else None
+
+
+def set_heater(room, on):
+    if DRY_RUN:
+        log(f"[dry-run] {room['name']}: heating {'ON' if on else 'OFF'}")
+        return
+    api("PATCH", f"/devices/{room['heater']}", [{"attributes": {"isOn": on}}])
+    log(f"{room['name']}: heating {'ON' if on else 'OFF'}")
+
+
+def send_mail(subject, body):
+    if not SMTP_USER or not SMTP_PASSWORD:
+        log(f"Mail not configured (.env), not sent: {subject}")
+        return
+    try:
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = SMTP_USER
+        msg["To"] = MAIL_TO
+        msg.set_content(f"{body}\n\n(sent by {socket.gethostname()})")
+        with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as smtp:
+            smtp.login(SMTP_USER, SMTP_PASSWORD)
+            smtp.send_message(msg)
+        log(f"Mail sent: {subject}")
+    except Exception as e:
+        log(f"Sending mail failed: {e}")
+
+
+def sensor_problem(dev):
+    """Returns a text describing the problem, or None if the sensor is fine."""
+    if dev is None:
+        return tr("p_missing")
+    if not dev.get("isReachable"):
+        return tr("p_unreachable")
+    if dev.get("attributes", {}).get("currentTemperature") is None:
+        return tr("p_notemp")
+    last_seen = dev.get("lastSeen")
+    if last_seen:
+        try:
+            seen = datetime.fromisoformat(last_seen.replace("Z", "+00:00"))
+            age = (datetime.now(timezone.utc) - seen).total_seconds() / 60
+            if age > STALE_MINUTES:
+                return tr("p_stale", min=f"{age:.0f}")
+        except ValueError:
+            pass
+    return None
+
+
+# ---------- thermostat ----------
+def control_room(room, devices, alerted):
+    """Controls one room. An error here stops only this room, not the rest."""
+    name = room["name"]
+    with LOCK:
+        cfg = dict(SETTINGS[name])
+        away = AWAY["on"]
+    if away:
+        cfg["target"] = AWAY_TEMP
+        if AWAY_INCLUDES_DISABLED:
+            cfg["enabled"] = True
+
+    sensor = devices.get(room["sensor"])
+    heater = devices.get(room["heater"])
+    temp = sensor.get("attributes", {}).get("currentTemperature") if sensor else None
+    heater_ok = heater is not None and heater.get("isReachable")
+    is_on = bool(heater["attributes"].get("isOn")) if heater else False
+
+    # Humidity lives in the sibling device of the sensor (same id, ending in _2).
+    hum_dev = devices.get(room["sensor"].rsplit("_", 1)[0] + "_2")
+    humidity = hum_dev.get("attributes", {}).get("currentRH") if hum_dev else None
+
+    # Power (watts) lives in the sibling device of the plug (ending in _2).
+    # A plug that is off can keep reporting its last reading, so count 0 W then.
+    pwr_dev = devices.get(room["heater"].rsplit("_", 1)[0] + "_2")
+    power = (pwr_dev.get("attributes", {}).get("currentActivePower") or 0) \
+        if (pwr_dev and heater_ok and is_on) else 0
+
+    problem = sensor_problem(sensor)
+    if not heater_ok:
+        problem = (problem + "; " if problem else "") + tr("p_plug")
+    set_state(name, temp=temp, humidity=humidity, heater_on=is_on, problem=problem, power=power)
+
+    # Switched off by you in the web UI: heating off, nothing else to do.
+    if not cfg["enabled"]:
+        if heater_ok and is_on:
+            set_heater(room, False)
+            set_state(name, temp=temp, heater_on=False, problem=problem, power=0)
+        return
+
+    if problem:
+        log(f"{name}: PROBLEM - {problem}")
+        if heater_ok and is_on:
+            set_heater(room, False)   # fail-safe
+            set_state(name, temp=temp, heater_on=False, problem=problem, power=0)
+        if name not in alerted:
+            send_mail(tr("m_problem_s", name=name), tr("m_problem_b", name=name, problem=problem))
+            alerted.add(name)
+        return
+
+    if name in alerted:
+        alerted.discard(name)
+        send_mail(tr("m_ok_s", name=name), tr("m_ok_b", name=name))
+
+    target = cfg["target"]
+    if temp <= target - HYSTERESIS:
+        want = True
+    elif temp >= target + HYSTERESIS:
+        want = False
+    else:
+        want = is_on   # inside the margin: leave as is
+
+    snapshot = (round(temp, 1), target, is_on)
+    if LAST_LOG.get(name) != snapshot:   # log only when something changed
+        LAST_LOG[name] = snapshot
+        log(f"{name}: {temp:.1f}°C (target {target:.1f}{' away' if away else ''}) "
+            f"heating {'on' if is_on else 'off'}")
+    if want != is_on:
+        set_heater(room, want)
+        set_state(name, temp=temp, heater_on=want, problem=None, **({} if want else {"power": 0}))
+
+
+def run_once(alerted):
+    # If this fails the hub itself is unreachable: thermostat_loop handles that.
+    devices = {d["id"]: d for d in api("GET", "/devices")}
+
+    if OUTDOOR_SENSOR:
+        out_sensor = devices.get(OUTDOOR_SENSOR)
+        out_hum = devices.get(OUTDOOR_SENSOR.rsplit("_", 1)[0] + "_2")
+        with LOCK:
+            if sensor_problem(out_sensor):
+                OUTDOOR.update(temp=None, humidity=None)   # stale/unreachable: show nothing
+            else:
+                OUTDOOR["temp"] = out_sensor["attributes"]["currentTemperature"]
+                OUTDOOR["humidity"] = out_hum.get("attributes", {}).get("currentRH") if out_hum else None
+
+    for room in ROOMS:
+        name = room["name"]
+        try:
+            control_room(room, devices, alerted)
+            if ROOM_FAILS.get(name, 0) >= ROOM_FAIL_MAIL_AFTER:
+                send_mail(tr("m_ok_s", name=name), tr("m_fixed_b", name=name))
+            ROOM_FAILS[name] = 0
+        except Exception as e:
+            ROOM_FAILS[name] = ROOM_FAILS.get(name, 0) + 1
+            log(f"{name}: ERROR ({ROOM_FAILS[name]}x in a row): {e}")
+            set_state(name, problem=tr("p_switch", err=e))
+            if ROOM_FAILS[name] == ROOM_FAIL_MAIL_AFTER:
+                send_mail(tr("m_fail_s", name=name),
+                          tr("m_fail_b", name=name, n=ROOM_FAILS[name], err=e))
+
+
+def thermostat_loop():
+    alerted = set()
+    hub_failures = 0
+    hub_mailed = False
+
+    while True:
+        try:
+            run_once(alerted)
+            hub_failures = 0
+            hub_mailed = False
+        except Exception as e:
+            hub_failures += 1
+            log(f"Hub error ({hub_failures}x): {e}")
+            if hub_failures >= HUB_FAIL_MAIL_AFTER and not hub_mailed:
+                send_mail(tr("m_hub_s"), tr("m_hub_b", n=hub_failures))
+                hub_mailed = True
+
+        if DRY_RUN:
+            return
+        WAKE.wait(CHECK_INTERVAL)
+        WAKE.clear()
+
+
+# ---------- demo mode (fake data, no hub) ----------
+DEMO_TEMPS = [17.6, 18.4, 15.2, 15.1, 18.1, 9.0]
+DEMO_HUMIDITY = [52, 45, 61, 68, 38, 65]
+DEMO_WATTS = [1500, 1000, 1200, 1200, 2000, 800]
+
+
+def demo_loop():
+    OUTDOOR.update(temp=3.4, humidity=87)
+    while True:
+        with LOCK:
+            away = AWAY["on"]
+            for i, room in enumerate(ROOMS):
+                s = SETTINGS[room["name"]]
+                enabled = s["enabled"] or (away and AWAY_INCLUDES_DISABLED)
+                goal = AWAY_TEMP if away else s["target"]
+                temp = DEMO_TEMPS[i % len(DEMO_TEMPS)]
+                on = enabled and temp < goal
+                STATE.setdefault(room["name"], {}).update(
+                    temp=temp, humidity=DEMO_HUMIDITY[i % len(DEMO_HUMIDITY)],
+                    heater_on=on, problem=None,
+                    power=DEMO_WATTS[i % len(DEMO_WATTS)] if on else 0)
+        WAKE.wait(1)
+        WAKE.clear()
+
+
+# ---------- web interface ----------
+PAGE = """<!doctype html>
+<html lang="__LANG__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__TITLE__</title>
+<style>
+  html, body, * {
+    touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  :root { --bg:#f4f5f7; --card:#fff; --text:#1c1e21; --muted:#6b7280; --accent:#e8590c; --ok:#2f9e44; --bad:#c92a2a; --btn:#eceef1; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#16181d; --card:#22252c; --text:#f1f3f5; --muted:#9aa0aa; --btn:#323640; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }
+  body { padding-bottom:140px; }
+  h1 { font-size:1.3rem; margin:4px 0 16px; text-align:center; }
+  #grid { display:grid; gap:10px; max-width:1200px; margin:0 auto; grid-template-columns:repeat(2,1fr); }
+  .card { background:var(--card); border-radius:14px; padding:12px 14px; box-shadow:0 1px 4px rgba(0,0,0,.12); }
+  .card.off { opacity:.65; }
+  .card.heat { background:#d29f2d; color:#1c1e21; --text:#1c1e21; --muted:#4d3b0e; --btn:rgba(255,255,255,.4); --ok:#14532d; }
+  .card.heat .now span.hum.low { color:#8f1515; }
+  .card.heat .now span.hum.ok { opacity: 0.80; }
+  .card.heat .now span.hum.high { color:#0b3d75; }
+  .head { display:flex; justify-content:space-between; align-items:center; }
+  .name { font-size:1rem; font-weight:600; }
+  .right { display:flex; align-items:center; gap:8px; }
+  .dot { width:12px; height:12px; border-radius:50%; background:#e03131; animation:pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity:1; } 50% { opacity:.15; } }
+  .pwr { width:30px; height:30px; padding:0; border:0; border-radius:50%; background:var(--btn); color:var(--muted); display:flex; align-items:center; justify-content:center; cursor:pointer; }
+  .pwr.on { color:var(--text); }
+  .pwr:active { transform:scale(.92); }
+  .now { font-size:2rem; font-weight:300; margin:4px 0 0; }
+  .now span { font-size:1.4rem; font-weight:300; color:var(--muted); }
+  .now span.hum { font-weight:600; }
+  .now span.hum.low { color:#e03131; }
+  .now span.hum.ok { opacity: 0.80; }
+  .now span.hum.high { color:#1c7ed6; }
+  .problem { color:var(--bad); font-size:.8rem; }
+  .card { cursor:pointer; }
+  .card.sel { outline:2px solid var(--muted); outline-offset:2px; }
+  #dock { position:fixed; left:0; right:0; bottom:0; max-width:520px; margin:0 auto; z-index:10;
+          background:var(--card); border-radius:20px 20px 0 0; box-shadow:0 -4px 18px rgba(0,0,0,.28);
+          padding:14px 24px calc(18px + env(safe-area-inset-bottom));
+          transform:translateY(130%); transition:transform .25s ease; }
+  #dock.show { transform:translateY(0); }
+  #dname { text-align:center; font-weight:600; font-size:1rem; color:var(--muted); margin-bottom:6px; }
+  .dctrl { display:flex; align-items:center; justify-content:space-between; }
+  .dctrl button { width:64px; height:64px; border:0; border-radius:50%; background:var(--btn); color:var(--text); font-size:2rem; cursor:pointer; }
+  .dctrl button:active { transform:scale(.94); }
+  #dval { font-size:2.4rem; font-weight:300; }
+  #foot { text-align:center; margin-top:16px; color:var(--muted); font-size:.8rem; }
+  #away { position:fixed; left:0; right:0; margin:0 auto; bottom:calc(16px + env(safe-area-inset-bottom));
+          width:56px; height:56px; border:0; border-radius:50%; background:var(--card); color:var(--muted);
+          box-shadow:0 2px 10px rgba(0,0,0,.3); display:flex; align-items:center; justify-content:center;
+          cursor:pointer; z-index:5; }
+  #away.on { background:var(--accent); color:#fff; }
+  #away:active { transform:scale(.94); }
+  #awaybar { display:none; text-align:center; margin:-6px 0 14px; color:var(--accent); font-weight:600; font-size:.9rem; }
+  #power { text-align:center; color:var(--muted); font-size:.95rem; margin:-8px 0 14px; }
+  #outdoor { font-size:.75em; font-weight:400; color:var(--muted); margin-left:6px; white-space:nowrap; }
+
+  /* Tablet / small screen: 3 columns, bigger cards */
+  @media (min-width:700px) {
+    body { padding:24px; padding-bottom:160px; }
+    h1 { font-size:1.6rem; margin-bottom:22px; }
+    #grid { grid-template-columns:repeat(3,1fr); gap:16px; }
+    .card { padding:18px 20px; border-radius:18px; }
+    .name { font-size:1.2rem; }
+    .now { font-size:2.8rem; margin-top:10px; }
+    .now span { font-size:1.8rem; }
+    .pwr { width:38px; height:38px; }
+    .pwr svg { width:22px; height:22px; }
+    .problem { font-size:.95rem; }
+    #away { width:64px; height:64px; }
+    #dock { max-width:600px; }
+  }
+
+  /* iPad landscape / desktop: 4 columns, even bigger */
+  @media (min-width:1000px) {
+    #grid { grid-template-columns:repeat(4,1fr); gap:20px; }
+    .card { padding:22px 24px; }
+    .name { font-size:1.35rem; }
+    .now { font-size:3.2rem; }
+    .now span { font-size:2rem; }
+  }
+</style>
+</head>
+<body>
+<h1>__TITLE__ <span id="outdoor"></span></h1>
+<div id="power"></div>
+<div id="awaybar">__AWAYBAR__</div>
+<div id="grid"></div>
+<div id="foot"></div>
+<button id="away"></button>
+<div id="dock">
+  <div id="dname"></div>
+  <div class="dctrl"><button id="dmin">−</button><span id="dval"></span><button id="dplus">+</button></div>
+</div>
+<script>
+const T = __T__;
+const MIN = __MIN__, MAX = __MAX__;
+let data = [];
+let selected = null, hideTimer = null;
+let away = false;
+let lastKey = "";
+
+const POWER_SVG = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></svg>';
+const EXIT_SVG = '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="M16 17l5-5-5-5"/><path d="M21 12H9"/></svg>';
+
+document.getElementById("away").setAttribute("aria-label", T.away_btn);
+document.getElementById("dmin").setAttribute("aria-label", T.lower);
+document.getElementById("dplus").setAttribute("aria-label", T.higher);
+
+function fmt(t) { return (t === null || t === undefined) ? "–" : t.toFixed(1); }
+
+function humHtml(h) {
+  if (h === null || h === undefined) return "";
+  const cls = h < 40 ? "low" : (h <= 60 ? "ok" : "high");
+  return '<span class="hum ' + cls + '">' + Math.round(h) + '%</span>';
+}
+
+function render() {
+  document.getElementById("away").className = away ? "on" : "";
+  document.getElementById("away").innerHTML = EXIT_SVG;
+  document.getElementById("awaybar").style.display = away ? "block" : "none";
+
+  const grid = document.getElementById("grid");
+  grid.innerHTML = "";
+  for (const r of data) {
+    const card = document.createElement("div");
+    card.className = "card" + (r.enabled ? "" : " off") + ((r.enabled && r.heater_on) ? " heat" : "") + (r.name === selected ? " sel" : "");
+    const chip = r.problem ? '<span class="dot" title="' + T.problem + '"></span>' : '';
+    const label = r.enabled ? T.heat_off : T.heat_on;
+    card.innerHTML =
+      '<div class="head"><span class="name"></span>' +
+      '<span class="right">' + chip +
+      '<button class="pwr ' + (r.enabled ? "on" : "") + '" title="' + label + '" aria-label="' + label + '">' + POWER_SVG + '</button>' +
+      '</span></div>' +
+      '<div class="now">' + fmt(r.temp) + '° ' + humHtml(r.humidity) + '</div>' +
+      '<div class="problem"></div>';
+    card.querySelector(".name").textContent = r.name;
+    card.querySelector(".problem").textContent = r.problem || "";
+    card.querySelector(".pwr").onclick = (e) => { e.stopPropagation(); if (away) return; change(r, { enabled: !r.enabled }); };
+    card.onclick = () => (selected === r.name ? hideDock() : selectRoom(r.name));
+    grid.appendChild(card);
+  }
+  renderDock();
+}
+
+function selectedRoom() { return data.find(r => r.name === selected); }
+
+function renderDock() {
+  const r = selectedRoom();
+  if (r) {
+    document.getElementById("dname").textContent = r.name;
+    document.getElementById("dval").textContent = fmt(r.target) + "°";
+  }
+}
+
+function resetHide() {
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(hideDock, 4000);
+}
+
+function selectRoom(name) {
+  if (away) return;   // nothing to adjust in away mode
+  selected = name;
+  render();
+  document.getElementById("dock").classList.add("show");
+  resetHide();
+}
+
+function hideDock() {
+  clearTimeout(hideTimer);
+  selected = null;
+  document.getElementById("dock").classList.remove("show");
+  render();
+}
+
+function nudge(delta) {
+  const r = selectedRoom();
+  if (!r) return;
+  resetHide();
+  change(r, { target: r.target + delta });
+}
+
+document.getElementById("dmin").onclick = () => nudge(-0.5);
+document.getElementById("dplus").onclick = () => nudge(0.5);
+document.addEventListener("click", (e) => {
+  if (!selected) return;
+  if (e.target.closest("#dock")) resetHide();
+  else if (!e.target.closest(".card")) hideDock();
+});
+
+async function change(room, patch) {
+  Object.assign(room, patch);
+  if (patch.target !== undefined) room.target = Math.max(MIN, Math.min(MAX, room.target));
+  render();
+  try {
+    await fetch("api/set", { method: "POST", headers: { "Content-Type": "application/json" },
+                             body: JSON.stringify(Object.assign({ name: room.name }, patch, patch.target !== undefined ? { target: room.target } : {})) });
+  } catch (e) {}
+  setTimeout(load, 1500);
+}
+
+async function toggleAway() {
+  away = !away;
+  hideDock();
+  try {
+    await fetch("api/set", { method: "POST", headers: { "Content-Type": "application/json" },
+                             body: JSON.stringify({ away: away }) });
+  } catch (e) {}
+  setTimeout(load, 1500);
+}
+document.getElementById("away").onclick = toggleAway;
+
+async function load() {
+  try {
+    const r = await fetch("api/status");
+    const j = await r.json();
+    const w = j.total_power || 0;
+    document.getElementById("power").textContent =
+      "⚡ " + (w >= 1000 ? (w / 1000).toFixed(1).replace(".", ",") + " kW" : Math.round(w) + " W");
+    const o = j.outdoor;
+    document.getElementById("outdoor").textContent =
+      (o && o.temp != null)
+        ? Math.round(o.temp) + "° " + (o.humidity != null ? Math.round(o.humidity) + "%" : "")
+        : "";
+    // Only redraw when something visible changed (power is not on the cards),
+    // so a tap is never lost because the button was replaced under your finger.
+    const key = JSON.stringify(j.rooms.map(({ power, ...rest }) => rest)) + j.away;
+    if (key !== lastKey) {
+      lastKey = key;
+      data = j.rooms;
+      away = j.away;
+      render();
+    }
+    document.getElementById("foot").textContent = T.updated + " " + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById("foot").textContent = T.no_conn;
+  }
+}
+
+// Block double-tap zoom, but still count the second tap as a click
+let lastTap = 0;
+document.addEventListener("touchend", (e) => {
+  const now = Date.now();
+  if (now - lastTap < 350) {
+    e.preventDefault();
+    const target = e.target.closest && e.target.closest("button, .card");
+    if (target) target.click();
+  }
+  lastTap = now;
+}, { passive: false });
+
+// Block pinch zoom (iOS)
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+
+load();
+setInterval(load, 10000);
+</script>
+</body>
+</html>
+"""
+
+
+def status_payload():
+    out = []
+    with LOCK:
+        for room in ROOMS:
+            name = room["name"]
+            st = STATE.get(name, {})
+            out.append({
+                "name": name,
+                "temp": st.get("temp"),
+                "humidity": st.get("humidity"),
+                "heater_on": st.get("heater_on", False),
+                "problem": st.get("problem"),
+                "target": SETTINGS[name]["target"],
+                # effective state: in away mode a switched-off room may still heat
+                "enabled": SETTINGS[name]["enabled"] or (AWAY["on"] and AWAY_INCLUDES_DISABLED),
+                # only count power while the plug is really on
+                "power": (st.get("power") or 0) if st.get("heater_on") else 0,
+            })
+        total = sum(r["power"] for r in out)
+        return {"away": AWAY["on"], "outdoor": dict(OUTDOOR), "total_power": total, "rooms": out}
+
+
+def render_page():
+    return (PAGE.replace("__T__", json.dumps(TEXT))
+                .replace("__AWAYBAR__", html.escape(tr("away_bar", temp=f"{AWAY_TEMP:g}")))
+                .replace("__TITLE__", html.escape(TITLE))
+                .replace("__LANG__", LANG)
+                .replace("__MIN__", str(MIN_TEMP))
+                .replace("__MAX__", str(MAX_TEMP)))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        raw = body if isinstance(body, bytes) else body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):
+        if self.path in ("/", "/index.html"):
+            self._send(200, render_page(), "text/html")
+        elif self.path == "/api/status":
+            self._send(200, json.dumps(status_payload()))
+        else:
+            self._send(404, "{}")
+
+    def do_POST(self):
+        if self.path != "/api/set":
+            return self._send(404, "{}")
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length))
+
+            # Away mode on/off (no room name)
+            if "away" in body and "name" not in body:
+                with LOCK:
+                    AWAY["on"] = bool(body["away"])
+                    save_settings()
+                log(f"Web: away mode {'ON' if AWAY['on'] else 'OFF'}")
+                WAKE.set()
+                return self._send(200, json.dumps(status_payload()))
+
+            name = body["name"]
+            with LOCK:
+                if name not in SETTINGS:
+                    return self._send(400, '{"error":"unknown room"}')
+                if "target" in body:
+                    SETTINGS[name]["target"] = clamp_target(body["target"])
+                if "enabled" in body:
+                    SETTINGS[name]["enabled"] = bool(body["enabled"])
+                save_settings()
+            log(f"Web: {name} -> {SETTINGS[name]}")
+            WAKE.set()   # let the thermostat react right away
+            self._send(200, json.dumps(status_payload()))
+        except Exception as e:
+            self._send(400, json.dumps({"error": str(e)}))
+
+
+def main():
+    global TOKEN
+    load_settings()
+    if not DEMO:
+        if not HUB_IP:
+            sys.exit("DIRIGERA_IP is not set (put it in .env, see .env.example).")
+        try:
+            TOKEN = open(TOKEN_FILE, encoding="utf-8").read().strip()
+        except FileNotFoundError:
+            sys.exit(f"Token file {TOKEN_FILE} not found. Run: python3 tools/get_token.py {HUB_IP}")
+    if DRY_RUN:
+        thermostat_loop()
+        return
+    server = ThreadingHTTPServer(("0.0.0.0", WEB_PORT), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    log(f"Web interface on port {WEB_PORT}" + (" (DEMO mode, fake data)" if DEMO else ""))
+    if DEMO:
+        demo_loop()
+    else:
+        thermostat_loop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,15 @@
+[Unit]
+Description=DIRIGERA thermostat
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Adjust User and the paths to where you put the project.
+User=pi
+WorkingDirectory=/home/pi/dirigera-thermostat
+ExecStart=/usr/bin/python3 /home/pi/dirigera-thermostat/thermostat.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

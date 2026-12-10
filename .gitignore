@@ -1,0 +1,8 @@
+config.json
+.env
+settings.json
+*.tmp
+__pycache__/
+*.pyc
+dirigera_token
+.DS_Store

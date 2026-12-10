@@ -1,0 +1,2 @@
+# No third-party packages: dirigera-thermostat uses the Python standard library only.
+# Requires Python 3.9 or newer.

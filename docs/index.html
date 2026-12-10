@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>How I heat my house for under €500</title>
+<meta name="claude:search" content="Project page for a DIY smart electric heating setup: cheap convector heaters, IKEA smart plugs and temperature sensors, and a small Raspberry Pi thermostat with a phone web interface. Includes a shopping list with prices, screenshots and honest limits. Similar to a home automation blog post or maker project write-up.">
+<style>
+  :root { --bg:#eceef1; --paper:#fff; --ink:#1c1e21; --muted:#5f6672; --line:#c9ced6; --amber:#d29f2d; --amber-ink:#4d3b0e; --link:#8a5a00; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px); box-sizing:border-box; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg:#16181d; --paper:#22252c; --ink:#f1f3f5; --muted:#a3a9b3; --line:#3a3f49; --link:#e6b84f; }
+  }
+  :root[data-theme="dark"] { --bg:#16181d; --paper:#22252c; --ink:#f1f3f5; --muted:#a3a9b3; --line:#3a3f49; --link:#e6b84f; }
+  * { box-sizing:border-box; }
+  html { scroll-padding-top:env(safe-area-inset-top,0px); }
+  body { margin:0; background:var(--bg); color:var(--ink); font:1.0625rem/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  main { max-width:720px; margin:0 auto; padding:48px 20px 72px; }
+  h1 { font-size:clamp(2.2rem,7vw,3.4rem); line-height:1.05; letter-spacing:-.02em; margin:0 0 14px; font-weight:800; }
+  h2 { font-size:1.45rem; line-height:1.2; margin:56px 0 12px; letter-spacing:-.01em; }
+  p { margin:0 0 14px; max-width:62ch; }
+  a { color:var(--link); text-underline-offset:3px; }
+  a:focus-visible { outline:3px solid var(--amber); outline-offset:2px; border-radius:2px; }
+  .lead { font-size:1.2rem; color:var(--muted); margin-bottom:28px; }
+  .receipt { background:var(--paper); border:1px solid var(--line); border-top:6px solid var(--amber); border-radius:4px; padding:22px 22px 18px; font:.95rem/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; overflow-x:auto; }
+  .receipt table { width:100%; border-collapse:collapse; min-width:420px; }
+  .receipt td { padding:5px 0; vertical-align:top; }
+  .receipt td:last-child { text-align:right; white-space:nowrap; padding-left:14px; }
+  .receipt .sub { color:var(--muted); font-size:.85rem; }
+  .receipt tr.total td { border-top:2px dashed var(--line); padding-top:12px; font-weight:700; font-size:1.15rem; }
+  .receipt .fine { margin:12px 0 0; color:var(--muted); font-size:.82rem; max-width:none; }
+  .steps { padding-left:1.2em; max-width:62ch; }
+  .steps li { margin-bottom:8px; }
+  .phones { display:flex; gap:18px; justify-content:center; flex-wrap:wrap; margin:20px 0 18px; }
+  .phones img { width:min(100%,250px); height:auto; border-radius:18px; border:1px solid var(--line); }
+  figure { margin:0; }
+  figcaption { color:var(--muted); font-size:.9rem; margin-top:8px; text-align:center; }
+  .wide { width:100%; height:auto; border-radius:10px; border:1px solid var(--line); }
+  .note { background:var(--paper); border-left:4px solid var(--amber); padding:12px 16px; margin:0 0 12px; border-radius:0 4px 4px 0; max-width:62ch; }
+  .note b { display:block; margin-bottom:2px; }
+  .note p { margin:0; }
+  code { font:.9em ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; background:var(--paper); border:1px solid var(--line); padding:1px 5px; border-radius:3px; }
+  pre { background:var(--paper); border:1px solid var(--line); padding:14px 16px; border-radius:4px; overflow-x:auto; font:.9rem/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; max-width:62ch; }
+  footer { margin-top:56px; color:var(--muted); font-size:.85rem; border-top:1px solid var(--line); padding-top:16px; }
+  footer p { max-width:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>How I heat my house for under €500</h1>
+  <p class="lead">Seven rooms, a thermostat for each one, about €415 of hardware. Cheap convector heaters, IKEA smart plugs and sensors, and a small Raspberry Pi that decides when to switch them on.</p>
+
+  <div class="receipt" role="group" aria-label="Shopping list">
+    <table>
+      <tr><td>7 × Alpina convector, 2000 W<br><span class="sub">Action, 750 / 1250 / 2000 W, adjustable thermostat</span></td><td>€139.65</td></tr>
+      <tr><td>7 × IKEA GRILLPLATS smart plug<br><span class="sub">switches the heater, measures its power</span></td><td>≈ €56</td></tr>
+      <tr><td>8 × IKEA TIMMERFLOTTE sensor<br><span class="sub">temperature and humidity: 7 rooms + outdoors</span></td><td>≈ €64</td></tr>
+      <tr><td>16 × AAA rechargeable batteries<br><span class="sub">the sensors don’t include any</span></td><td>≈ €16</td></tr>
+      <tr><td>1 × IKEA DIRIGERA hub</td><td>€89.99</td></tr>
+      <tr><td>1 × Raspberry Pi<br><span class="sub">or any computer that stays on</span></td><td>≈ €50</td></tr>
+      <tr class="total"><td>Total</td><td>≈ €415</td></tr>
+    </table>
+    <p class="fine">Hardware only, electricity not included. Convector and hub prices are from the shops in France; plug, sensor, battery and Pi prices are approximate and vary by country.</p>
+  </div>
+
+  <h2>What it does</h2>
+  <p>Each room gets a temperature sensor and a heater on a smart plug. The Pi reads the sensors from the DIRIGERA every 15 seconds and switches each plug on below your target temperature and off above it. You set the targets from your phone.</p>
+  <ol class="steps">
+    <li>A TIMMERFLOTTE measures the room.</li>
+    <li>The Pi compares it with that room’s target.</li>
+    <li>It switches the GRILLPLATS under the convector on or off.</li>
+  </ol>
+  <p>The convector’s own thermostat stays on as a safety net, set higher than any target I use. If the Pi or the hub ever fails, a heater can’t run away.</p>
+
+  <h2>The interface</h2>
+  <div class="phones">
+    <figure><img src="screenshots/phone-light-dock.png" alt="Phone screenshot: six room cards, three amber because their heaters are on, and a panel for adjusting the target temperature"><figcaption>Tap a room, then − or +</figcaption></figure>
+    <figure><img src="screenshots/phone-dark-away.png" alt="Phone screenshot in dark mode with away mode active"><figcaption>Away mode: every room at 14°</figcaption></figure>
+  </div>
+  <figure><img class="wide" src="screenshots/tablet-landscape.png" alt="Tablet screenshot with cards four to a row and the total power draw at the top"><figcaption>Four cards per row on a landscape iPad or desktop</figcaption></figure>
+  <p style="margin-top:18px">Every card shows temperature and humidity, turns amber while its heater is running, and has its own on/off button. The total power draw sits under the title, and the outdoor temperature next to it. One button puts the whole house in frost-protection mode when you leave.</p>
+
+  <h2>Before you copy this</h2>
+  <div class="note"><b>Cheap to buy, not cheap to run.</b><p>An electric convector turns 1 kWh of electricity into 1 kWh of heat. A heat pump delivers roughly three to four times that. This setup works well for rooms you heat a few hours a day or keep just above freezing. For a living room that is heated all day, a heat pump is worth pricing up.</p></div>
+  <div class="note"><b>Mind the electrics.</b><p>The GRILLPLATS for France is rated for 3680 W (16 A), so a 2000 W convector fits, but plug it straight into the wall, never into an extension lead. Several heaters starting together can trip a 16 A circuit.</p></div>
+  <div class="note"><b>Pairing can take patience.</b><p>The TIMMERFLOTTE uses Matter over Thread, and some buyers report that it took several attempts to connect to the hub. Mine are working fine now.</p></div>
+  <div class="note"><b>The hub’s local API is unofficial.</b><p>It isn’t a documented IKEA interface, so a future firmware update could change it.</p></div>
+
+  <h2>Get the code</h2>
+  <p>The thermostat is a single Python file with no dependencies. It has a demo mode that needs no hardware, so you can try the interface first:</p>
+  <pre>git clone https://github.comlucille-bellepluereE/dirigera-thermostat.git
+cd dirigera-thermostat
+python3 thermostat.py --demo</pre>
+  <p>The README covers getting a token from the hub, finding your device IDs, and running it at boot. The code is on <a href="https://github.com/lucille-bellepluere/dirigera-thermostat">GitHub</a> under the MIT licence.</p>
+
+  <footer>
+    <p>The convectors are the <a href="https://www.action.com/fr-fr/p/3201584/convecteur-electrique-alpina/">Alpina electric convector from Action</a>, €19.95, suitable for rooms up to about 15 m².</p>
+    <p>IKEA, DIRIGERA, TIMMERFLOTTE and GRILLPLATS are trademarks of Inter IKEA Systems B.V. This is an independent hobby project, not affiliated with or endorsed by IKEA or Action. It comes with no warranty: you are switching mains-powered heaters, so use your own judgement.</p>
+  </footer>
+</main>
+</body>
+</html>

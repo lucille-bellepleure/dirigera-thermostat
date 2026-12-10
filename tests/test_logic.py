@@ -1,0 +1,158 @@
+"""Tests for the thermostat logic. Run with:  python3 -m unittest discover -s tests -v
+
+No hub, token or network needed: the hub API is replaced by a fake.
+"""
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+os.environ["THERMOSTAT_CONFIG"] = os.path.join(ROOT, "config.example.json")
+os.environ["THERMOSTAT_SETTINGS"] = os.path.join(tempfile.mkdtemp(), "settings.json")
+
+import thermostat as t          # noqa: E402
+import list_devices             # noqa: E402
+
+NOW = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+ROOM_A = {"name": "A", "sensor": "s1_1", "heater": "p1_1", "target": 18.0}
+ROOM_B = {"name": "B", "sensor": "s2_1", "heater": "p2_1", "target": 18.0}
+
+
+def devices(sid, pid, temp, on, reachable=True, last_seen=NOW, watts=1000):
+    return {
+        sid: {"id": sid, "isReachable": reachable, "lastSeen": last_seen,
+              "attributes": {"currentTemperature": temp}},
+        sid.rsplit("_", 1)[0] + "_2": {"attributes": {"currentRH": 50}},
+        pid: {"id": pid, "isReachable": True, "attributes": {"isOn": on}},
+        pid.rsplit("_", 1)[0] + "_2": {"attributes": {"currentActivePower": watts}},
+    }
+
+
+class ThermostatTests(unittest.TestCase):
+    def setUp(self):
+        t.ROOMS[:] = [dict(ROOM_A), dict(ROOM_B)]
+        t.SETTINGS.clear()
+        t.SETTINGS.update({"A": {"target": 18.0, "enabled": True},
+                           "B": {"target": 18.0, "enabled": True}})
+        t.AWAY["on"] = False
+        t.STATE.clear()
+        t.LAST_LOG.clear()
+        t.ROOM_FAILS.clear()
+        self.calls = []
+        self.mails = []
+        p1 = mock.patch.object(t, "api", lambda m, path, body=None: self.calls.append((m, path, body)))
+        p2 = mock.patch.object(t, "send_mail", lambda s, b: self.mails.append(s))
+        p1.start(); p2.start()
+        self.addCleanup(p1.stop); self.addCleanup(p2.stop)
+
+    def run_room(self, room, devs):
+        t.control_room(room, devs, set())
+
+    def patches(self):
+        return [(c[1], c[2][0]["attributes"]["isOn"]) for c in self.calls if c[0] == "PATCH"]
+
+    def test_cold_room_turns_heating_on(self):
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 16.0, False))
+        self.assertEqual(self.patches(), [("/devices/p1_1", True)])
+
+    def test_warm_room_turns_heating_off(self):
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 19.0, True))
+        self.assertEqual(self.patches(), [("/devices/p1_1", False)])
+
+    def test_inside_hysteresis_leaves_state_alone(self):
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 18.2, True))
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 17.8, False))
+        self.assertEqual(self.patches(), [])
+
+    def test_stale_sensor_switches_off_and_mails(self):
+        old = "2020-01-01T00:00:00Z"
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 16.0, True, last_seen=old))
+        self.assertEqual(self.patches(), [("/devices/p1_1", False)])
+        self.assertEqual(len(self.mails), 1)
+
+    def test_unreachable_sensor_switches_off(self):
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 16.0, True, reachable=False))
+        self.assertEqual(self.patches(), [("/devices/p1_1", False)])
+
+    def test_away_mode_uses_away_temperature(self):
+        t.AWAY["on"] = True   # target 18 would heat at 15.0, away target 14 must not
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 15.0, False))
+        self.assertEqual(self.patches(), [])
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 13.0, False))
+        self.assertEqual(self.patches(), [("/devices/p1_1", True)])
+
+    def test_away_mode_heats_disabled_rooms_and_the_ui_shows_it(self):
+        t.SETTINGS["A"]["enabled"] = False
+        t.AWAY["on"] = True
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 10.0, False))
+        self.assertEqual(self.patches(), [("/devices/p1_1", True)])
+        room = [r for r in t.status_payload()["rooms"] if r["name"] == "A"][0]
+        self.assertTrue(room["enabled"])   # card must match reality
+
+    def test_away_mode_can_leave_disabled_rooms_off(self):
+        t.SETTINGS["A"]["enabled"] = False
+        t.AWAY["on"] = True
+        with mock.patch.object(t, "AWAY_INCLUDES_DISABLED", False):
+            self.run_room(ROOM_A, devices("s1_1", "p1_1", 10.0, False))
+            room = [r for r in t.status_payload()["rooms"] if r["name"] == "A"][0]
+        self.assertEqual(self.patches(), [])
+        self.assertFalse(room["enabled"])
+
+    def test_disabled_room_is_switched_off(self):
+        t.SETTINGS["A"]["enabled"] = False
+        self.run_room(ROOM_A, devices("s1_1", "p1_1", 10.0, True))
+        self.assertEqual(self.patches(), [("/devices/p1_1", False)])
+
+    def test_total_power_counts_only_heaters_that_are_on(self):
+        devs = {}
+        devs.update(devices("s1_1", "p1_1", 18.0, True, watts=1500))
+        devs.update(devices("s2_1", "p2_1", 18.0, False, watts=999))
+        for r in t.ROOMS:
+            self.run_room(r, devs)
+        self.assertEqual(t.status_payload()["total_power"], 1500)
+
+    def test_one_failing_room_does_not_stop_the_others(self):
+        seen = []
+
+        def fake_control(room, devs, alerted):
+            if room["name"] == "A":
+                raise RuntimeError("boom")
+            seen.append(room["name"])
+
+        with mock.patch.object(t, "control_room", fake_control), \
+             mock.patch.object(t, "api", lambda *a, **k: []):
+            t.run_once(set())
+        self.assertEqual(seen, ["B"])
+        self.assertEqual(t.ROOM_FAILS["A"], 1)
+
+    def test_clamp_target_rounds_to_half_degrees_and_limits(self):
+        self.assertEqual(t.clamp_target(18.3), 18.5)
+        self.assertEqual(t.clamp_target(99), t.MAX_TEMP)
+        self.assertEqual(t.clamp_target(-5), t.MIN_TEMP)
+
+
+class ListDevicesTests(unittest.TestCase):
+    def test_summarize_finds_sensors_and_outlets(self):
+        devs = [
+            {"id": "a_1", "type": "sensor", "isReachable": True, "room": {"name": "Hall "},
+             "attributes": {"currentTemperature": 20.5, "customName": "Hall Temp", "model": "TIMMERFLOTTE temp/hmd sensor"}},
+            {"id": "a_2", "type": "sensor", "attributes": {"currentRH": 55}},
+            {"id": "b_1", "type": "outlet", "isReachable": True, "room": {"name": "Hall "},
+             "attributes": {"isOn": False, "customName": "Hall Heater", "model": "GRILLPLATS Plug"}},
+            {"id": "b_2", "type": "unknown", "attributes": {"currentActivePower": 0}},
+        ]
+        sensors, outlets = list_devices.summarize(devs)
+        self.assertEqual([s["id"] for s in sensors], ["a_1"])
+        self.assertEqual(sensors[0]["humidity"], 55)
+        self.assertEqual(sensors[0]["room"], "Hall")
+        self.assertEqual([o["id"] for o in outlets], ["b_1"])
+        self.assertTrue(outlets[0]["power_meter"])
+
+
+if __name__ == "__main__":
+    unittest.main()
