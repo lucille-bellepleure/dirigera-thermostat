@@ -218,6 +218,26 @@ for _r in ROOMS:
             sys.exit(f"config.json: room {_r!r} is missing '{_k}'")
     _r.setdefault("target", 18.0)
 
+# Groups (optional), e.g. a main house and a gite. Each group has its own away mode and may
+# have its own max_temp. Rooms name their group with "group"; rooms without one go in an
+# unnamed group (no heading). Without "groups" in the config everything works as one house.
+#   "groups": [{"name": "Main House", "max_temp": 20.0}, {"name": "Gite", "max_temp": 21.0}]
+GROUPS = []                # [{"name": str, "max_temp": float}] in display order
+for _g in CFG.get("groups", []):
+    _g = {"name": _g} if isinstance(_g, str) else dict(_g)
+    if not _g.get("name"):
+        sys.exit("config.json: every group needs a \"name\"")
+    GROUPS.append({"name": _g["name"], "max_temp": float(_g.get("max_temp", MAX_TEMP))})
+for _r in ROOMS:
+    _r["group"] = _r.get("group") or ""
+    if not any(g["name"] == _r["group"] for g in GROUPS):
+        if _r["group"]:
+            print(f"config.json: room {_r['name']!r} names group {_r['group']!r}, which is not "
+                  "in \"groups\"; added with the default max_temp", flush=True)
+            GROUPS.append({"name": _r["group"], "max_temp": MAX_TEMP})
+        else:
+            GROUPS.insert(0, {"name": "", "max_temp": MAX_TEMP})
+
 HUB_IP = os.environ.get("DIRIGERA_IP", "")
 TOKEN_FILE = os.path.expanduser(os.environ.get("DIRIGERA_TOKEN_FILE", "~/dirigera_token"))
 SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
@@ -240,7 +260,7 @@ LOCK = threading.Lock()
 WAKE = threading.Event()   # lets the loop react immediately when you change something in the UI
 SETTINGS = {}              # room name -> {"target": float, "enabled": bool}
 STATE = {}                 # room name -> last measured state
-AWAY = {"on": False}       # away mode: all rooms at AWAY_TEMP
+AWAY = {}                  # group name -> away mode on (rooms of that group at AWAY_TEMP)
 OUTDOOR = {"temp": None, "humidity": None}
 ROOM_FAILS = {}            # room name -> consecutive rounds with an error
 WAITING = set()         # rooms waiting because of max_heaters_on
@@ -255,10 +275,39 @@ def log(msg):
     print(f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}", flush=True)
 
 
+# ---------- groups ----------
+def group_of(room):
+    return room.get("group") or ""
+
+
+def group_max(group):
+    """Highest target allowed in this group (its own max_temp, else the global one)."""
+    for g in GROUPS:
+        if g["name"] == group:
+            return g["max_temp"]
+    return MAX_TEMP
+
+
+def is_away(group):
+    return bool(AWAY.get(group, False))
+
+
+def set_away(on, group=None):
+    """Away mode on/off for one group, or for every group when group is None."""
+    names = [group] if group is not None else [g["name"] for g in GROUPS] + [""]
+    for name in names:
+        AWAY[name] = bool(on)
+
+
+def room_by_name(name):
+    return next((r for r in ROOMS if r["name"] == name), None)
+
+
 # ---------- settings ----------
-def clamp_target(value):
+def clamp_target(value, group=None):
     value = round(float(value) * 2) / 2   # steps of 0.5
-    return max(MIN_TEMP, min(MAX_TEMP, value))
+    top = group_max(group) if group is not None else MAX_TEMP
+    return max(MIN_TEMP, min(top, value))
 
 
 def load_settings():
@@ -271,16 +320,22 @@ def load_settings():
     for room in ROOMS:
         s = saved.get(room["name"], {})
         SETTINGS[room["name"]] = {
-            "target": clamp_target(s.get("target", room["target"])),
+            "target": clamp_target(s.get("target", room["target"]), group_of(room)),
             "enabled": bool(s.get("enabled", True)),
         }
-    AWAY["on"] = bool(saved.get("__away__", False))
+    away = saved.get("__away__", False)
+    if isinstance(away, dict):          # per group
+        set_away(False)
+        for group, on in away.items():
+            AWAY[group] = bool(on)
+    else:                               # older settings.json: one switch for the whole house
+        set_away(bool(away))
 
 
 def save_settings():
     tmp = SETTINGS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({**SETTINGS, "__away__": AWAY["on"]}, f, indent=2, ensure_ascii=False)
+        json.dump({**SETTINGS, "__away__": dict(AWAY)}, f, indent=2, ensure_ascii=False)
     os.replace(tmp, SETTINGS_FILE)
 
 
@@ -355,7 +410,7 @@ def control_room(room, devices, alerted, limit=None):
     name = room["name"]
     with LOCK:
         cfg = dict(SETTINGS[name])
-        away = AWAY["on"]
+        away = is_away(group_of(room))
     if away:
         cfg["target"] = away_target()
         if AWAY_INCLUDES_DISABLED:
@@ -503,8 +558,8 @@ def demo_loop():
     OUTDOOR.update(temp=3.4, humidity=87)
     while True:
         with LOCK:
-            away = AWAY["on"]
             for i, room in enumerate(ROOMS):
+                away = is_away(group_of(room))
                 s = SETTINGS[room["name"]]
                 enabled = s["enabled"] or (away and AWAY_INCLUDES_DISABLED)
                 goal = away_target() if away else s["target"]
@@ -541,7 +596,16 @@ PAGE = """<!doctype html>
   body { margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }
   body { padding-bottom:140px; }
   h1 { font-size:1.3rem; margin:4px 0 16px; text-align:center; }
-  #grid { display:grid; gap:10px; max-width:1200px; margin:0 auto; grid-template-columns:repeat(2,1fr); }
+  .grid { display:grid; gap:10px; max-width:1200px; margin:0 auto; grid-template-columns:repeat(2,1fr); }
+  .group { max-width:1200px; margin:0 auto 18px; }
+  .ghead { display:flex; align-items:center; justify-content:space-between; margin:6px 2px 10px; }
+  .ghead h2 { font-size:1.05rem; margin:0; color:var(--muted); font-weight:600; }
+  .gaway { display:flex; align-items:center; gap:6px; border:0; border-radius:18px; padding:6px 12px;
+           background:var(--card); color:var(--muted); box-shadow:0 1px 4px rgba(0,0,0,.15); cursor:pointer; font-size:.85rem; }
+  .gaway.on { background:var(--accent); color:#fff; }
+  .gaway:active { transform:scale(.94); }
+  .gaway svg { width:16px; height:16px; }
+  .gbar { text-align:center; color:var(--accent); font-weight:600; font-size:.85rem; margin:-4px 0 10px; }
   .card { background:var(--card); border-radius:14px; padding:12px 14px; box-shadow:0 1px 4px rgba(0,0,0,.12); }
   .card.off { opacity:.65; }
   .card.heat { background:#d29f2d; color:#1c1e21; --text:#1c1e21; --muted:#4d3b0e; --btn:rgba(255,255,255,.4); --ok:#14532d; }
@@ -595,7 +659,7 @@ PAGE = """<!doctype html>
   @media (min-width:700px) {
     body { padding:24px; padding-bottom:160px; }
     h1 { font-size:1.6rem; margin-bottom:22px; }
-    #grid { grid-template-columns:repeat(3,1fr); gap:16px; }
+    .grid { grid-template-columns:repeat(3,1fr); gap:16px; }
     .card { padding:18px 20px; border-radius:18px; }
     .name { font-size:1.2rem; }
     .now { font-size:2.8rem; margin-top:10px; }
@@ -609,7 +673,7 @@ PAGE = """<!doctype html>
 
   /* iPad landscape / desktop: 4 columns, even bigger */
   @media (min-width:1000px) {
-    #grid { grid-template-columns:repeat(4,1fr); gap:20px; }
+    .grid { grid-template-columns:repeat(4,1fr); gap:20px; }
     .card { padding:22px 24px; }
     .name { font-size:1.35rem; }
     .now { font-size:3.2rem; }
@@ -621,7 +685,7 @@ PAGE = """<!doctype html>
 <h1>__TITLE__ <span id="outdoor"></span></h1>
 <div id="power"></div>
 <div id="awaybar">__AWAYBAR__</div>
-<div id="grid"></div>
+<div id="groups"></div>
 <div id="foot"></div>
 <button id="away"></button>
 <div id="dock">
@@ -633,7 +697,9 @@ const T = __T__;
 const MIN = __MIN__, MAX = __MAX__;
 let data = [];
 let selected = null, hideTimer = null;
-let away = false;
+let away = false;          // any group away (one-house setups: the whole house)
+let groups = [];           // [{name, max, away}]
+let awayText = "";
 let lastKey = "";
 
 const POWER_SVG = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.8 0"/></svg>';
@@ -651,30 +717,68 @@ function humHtml(h) {
   return '<span class="hum ' + cls + '">' + Math.round(h) + '%</span>';
 }
 
-function render() {
-  document.getElementById("away").className = away ? "on" : "";
-  document.getElementById("away").innerHTML = EXIT_SVG;
-  document.getElementById("awaybar").style.display = away ? "block" : "none";
+function single() {          // no groups configured: one house, one away button at the bottom
+  return groups.length <= 1 && !(groups[0] && groups[0].name);
+}
 
-  const grid = document.getElementById("grid");
-  grid.innerHTML = "";
-  for (const r of data) {
-    const card = document.createElement("div");
-    card.className = "card" + (r.enabled ? "" : " off") + ((r.enabled && r.heater_on) ? " heat" : "") + (r.name === selected ? " sel" : "");
-    const chip = r.problem ? '<span class="dot" title="' + T.problem + '"></span>' : '';
-    const label = r.enabled ? T.heat_off : T.heat_on;
-    card.innerHTML =
-      '<div class="head"><span class="name"></span>' +
-      '<span class="right">' + chip +
-      '<button class="pwr ' + (r.enabled ? "on" : "") + '" title="' + label + '" aria-label="' + label + '">' + POWER_SVG + '</button>' +
-      '</span></div>' +
-      '<div class="now">' + fmt(r.temp) + '° ' + humHtml(r.humidity) + '</div>' +
-      '<div class="problem"></div>';
-    card.querySelector(".name").textContent = r.name;
-    card.querySelector(".problem").textContent = r.problem || "";
-    card.querySelector(".pwr").onclick = (e) => { e.stopPropagation(); if (away) return; change(r, { enabled: !r.enabled }); };
-    card.onclick = () => (selected === r.name ? hideDock() : selectRoom(r.name));
-    grid.appendChild(card);
+function groupAway(name) {
+  const g = groups.find(g => g.name === name);
+  return g ? g.away : away;
+}
+
+function makeCard(r) {
+  const card = document.createElement("div");
+  card.className = "card" + (r.enabled ? "" : " off") + ((r.enabled && r.heater_on) ? " heat" : "") + (r.name === selected ? " sel" : "");
+  const chip = r.problem ? '<span class="dot" title="' + T.problem + '"></span>' : '';
+  const label = r.enabled ? T.heat_off : T.heat_on;
+  card.innerHTML =
+    '<div class="head"><span class="name"></span>' +
+    '<span class="right">' + chip +
+    '<button class="pwr ' + (r.enabled ? "on" : "") + '" title="' + label + '" aria-label="' + label + '">' + POWER_SVG + '</button>' +
+    '</span></div>' +
+    '<div class="now">' + fmt(r.temp) + '° ' + humHtml(r.humidity) + '</div>' +
+    '<div class="problem"></div>';
+  card.querySelector(".name").textContent = r.name;
+  card.querySelector(".problem").textContent = r.problem || "";
+  card.querySelector(".pwr").onclick = (e) => { e.stopPropagation(); if (groupAway(r.group)) return; change(r, { enabled: !r.enabled }); };
+  card.onclick = () => (selected === r.name ? hideDock() : selectRoom(r.name));
+  return card;
+}
+
+function render() {
+  const one = single();
+  const btn = document.getElementById("away");
+  btn.style.display = one ? "" : "none";
+  btn.className = away ? "on" : "";
+  btn.innerHTML = EXIT_SVG;
+  document.getElementById("awaybar").style.display = (one && away) ? "block" : "none";
+
+  const wrap = document.getElementById("groups");
+  wrap.innerHTML = "";
+  for (const g of (groups.length ? groups : [{ name: "", away: away }])) {
+    const sec = document.createElement("section");
+    sec.className = "group";
+    if (!one) {
+      const head = document.createElement("div");
+      head.className = "ghead";
+      head.innerHTML = '<h2></h2><button class="gaway' + (g.away ? " on" : "") + '">' + EXIT_SVG + '<span></span></button>';
+      head.querySelector("h2").textContent = g.name;
+      head.querySelector("span").textContent = T.away_btn;
+      head.querySelector("button").setAttribute("aria-label", T.away_btn + (g.name ? " " + g.name : ""));
+      head.querySelector("button").onclick = (e) => { e.stopPropagation(); toggleAway(g); };
+      sec.appendChild(head);
+      if (g.away) {
+        const bar = document.createElement("div");
+        bar.className = "gbar";
+        bar.textContent = awayText;
+        sec.appendChild(bar);
+      }
+    }
+    const grid = document.createElement("div");
+    grid.className = "grid";
+    for (const r of data) if ((r.group || "") === g.name) grid.appendChild(makeCard(r));
+    sec.appendChild(grid);
+    wrap.appendChild(sec);
   }
   renderDock();
 }
@@ -695,7 +799,8 @@ function resetHide() {
 }
 
 function selectRoom(name) {
-  if (away) return;   // nothing to adjust in away mode
+  const room = data.find(r => r.name === name);
+  if (!room || groupAway(room.group)) return;   // nothing to adjust in away mode
   selected = name;
   render();
   document.getElementById("dock").classList.add("show");
@@ -722,7 +827,7 @@ function nudge(delta) {
   if (!r) return;
   resetHide();
   const next = r.target + delta;
-  if (next > MAX + 0.01 || next < MIN - 0.01) {      // already at the limit: flash, don't change
+  if (next > (r.max ?? MAX) + 0.01 || next < MIN - 0.01) {      // already at the limit: flash, don't change
     flashLimit(document.getElementById(delta > 0 ? "dplus" : "dmin"));
     return;
   }
@@ -739,7 +844,7 @@ document.addEventListener("click", (e) => {
 
 async function change(room, patch) {
   Object.assign(room, patch);
-  if (patch.target !== undefined) room.target = Math.max(MIN, Math.min(MAX, room.target));
+  if (patch.target !== undefined) room.target = Math.max(MIN, Math.min(room.max ?? MAX, room.target));
   render();
   try {
     await fetch("api/set", { method: "POST", headers: { "Content-Type": "application/json" },
@@ -748,16 +853,27 @@ async function change(room, patch) {
   setTimeout(load, 1500);
 }
 
-async function toggleAway() {
-  away = !away;
+async function toggleAway(group) {
+  // group: one group's away mode; nothing (the bottom button): the whole house
+  const body = {};
+  if (group && group.name !== undefined && !single()) {
+    group.away = !group.away;
+    body.away = group.away;
+    body.group = group.name;
+    away = groups.some(g => g.away);
+  } else {
+    away = !away;
+    for (const g of groups) g.away = away;
+    body.away = away;
+  }
   hideDock();
   try {
     await fetch("api/set", { method: "POST", headers: { "Content-Type": "application/json" },
-                             body: JSON.stringify({ away: away }) });
+                             body: JSON.stringify(body) });
   } catch (e) {}
   setTimeout(load, 1500);
 }
-document.getElementById("away").onclick = toggleAway;
+document.getElementById("away").onclick = () => toggleAway();
 
 async function load() {
   try {
@@ -766,7 +882,7 @@ async function load() {
     const w = j.total_power || 0;
     document.getElementById("power").textContent =
       "⚡ " + (w >= 1000 ? (w / 1000).toFixed(1).replace(".", ",") + " kW" : Math.round(w) + " W");
-    if (j.away_text) document.getElementById("awaybar").textContent = j.away_text;
+    if (j.away_text) { document.getElementById("awaybar").textContent = j.away_text; awayText = j.away_text; }
     const o = j.outdoor;
     document.getElementById("outdoor").textContent =
       (o && o.temp != null)
@@ -774,11 +890,12 @@ async function load() {
         : "";
     // Only redraw when something visible changed (power is not on the cards),
     // so a tap is never lost because the button was replaced under your finger.
-    const key = JSON.stringify(j.rooms.map(({ power, ...rest }) => rest)) + j.away;
+    const key = JSON.stringify(j.rooms.map(({ power, ...rest }) => rest)) + j.away + JSON.stringify(j.groups);
     if (key !== lastKey) {
       lastKey = key;
       data = j.rooms;
       away = j.away;
+      groups = j.groups || [];
       render();
     }
     document.getElementById("foot").textContent = T.updated + " " + new Date().toLocaleTimeString();
@@ -816,20 +933,26 @@ def status_payload():
         for room in ROOMS:
             name = room["name"]
             st = STATE.get(name, {})
+            group = group_of(room)
             out.append({
                 "name": name,
+                "group": group,
+                "max": group_max(group),
                 "temp": st.get("temp"),
                 "humidity": st.get("humidity"),
                 "heater_on": st.get("heater_on", False),
                 "problem": st.get("problem"),
                 "target": SETTINGS[name]["target"],
                 # effective state: in away mode a switched-off room may still heat
-                "enabled": SETTINGS[name]["enabled"] or (AWAY["on"] and AWAY_INCLUDES_DISABLED),
+                "enabled": SETTINGS[name]["enabled"] or (is_away(group) and AWAY_INCLUDES_DISABLED),
                 # only count power while the plug is really on
                 "power": (st.get("power") or 0) if st.get("heater_on") else 0,
             })
         total = sum(r["power"] for r in out)
-        return {"away": AWAY["on"], "outdoor": dict(OUTDOOR), "total_power": total, "away_text": away_text(), "rooms": out}
+        groups = [{"name": g["name"], "max": g["max_temp"], "away": is_away(g["name"])}
+                  for g in GROUPS if any(group_of(r) == g["name"] for r in ROOMS)]
+        return {"away": any(g["away"] for g in groups), "groups": groups, "outdoor": dict(OUTDOOR),
+                "total_power": total, "away_text": away_text(), "rooms": out}
 
 
 def render_page():
@@ -869,12 +992,16 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length))
 
-            # Away mode on/off (no room name)
+            # Away mode on/off (no room name): for one "group", or for every group
             if "away" in body and "name" not in body:
+                group = body.get("group")
+                if group is not None and not any(g["name"] == group for g in GROUPS):
+                    return self._send(400, '{"error":"unknown group"}')
                 with LOCK:
-                    AWAY["on"] = bool(body["away"])
+                    set_away(body["away"], group)
                     save_settings()
-                log(f"Web: away mode {'ON' if AWAY['on'] else 'OFF'}")
+                log(f"Web: away mode {'ON' if body['away'] else 'OFF'}"
+                    + (f" for {group}" if group else ""))
                 WAKE.set()
                 return self._send(200, json.dumps(status_payload()))
 
@@ -883,7 +1010,7 @@ class Handler(BaseHTTPRequestHandler):
                 if name not in SETTINGS:
                     return self._send(400, '{"error":"unknown room"}')
                 if "target" in body:
-                    SETTINGS[name]["target"] = clamp_target(body["target"])
+                    SETTINGS[name]["target"] = clamp_target(body["target"], group_of(room_by_name(name)))
                 if "enabled" in body:
                     SETTINGS[name]["enabled"] = bool(body["enabled"])
                 save_settings()

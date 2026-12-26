@@ -5,12 +5,16 @@
   "away_temp": 14.0,
   "check_interval": 15,
   "outdoor_sensor": "REPLACE-WITH-OUTDOOR-SENSOR-ID_1",
+  "groups": [
+    { "name": "Main House", "max_temp": 20.0 },
+    { "name": "Gite",       "max_temp": 21.0 }
+  ],
   "rooms": [
-    { "name": "Living room", "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 18.0 },
-    { "name": "Kitchen",     "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 18.0 },
-    { "name": "Bedroom",     "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 15.0 },
-    { "name": "Bathroom",    "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 16.0 },
-    { "name": "Office",      "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 19.0 },
-    { "name": "Guest room",  "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 12.0 }
+    { "name": "Living room", "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 18.0, "group": "Main House" },
+    { "name": "Kitchen",     "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 18.0, "group": "Main House" },
+    { "name": "Bedroom",     "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 15.0, "group": "Main House" },
+    { "name": "Bathroom",    "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 16.0, "group": "Main House" },
+    { "name": "Office",      "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 19.0, "group": "Main House" },
+    { "name": "Guest room",  "sensor": "REPLACE-SENSOR-ID_1", "heater": "REPLACE-PLUG-ID_1", "target": 12.0, "group": "Gite" }
   ]
 }

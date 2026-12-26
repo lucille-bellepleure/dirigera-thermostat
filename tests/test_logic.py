@@ -39,7 +39,7 @@ class ThermostatTests(unittest.TestCase):
         t.SETTINGS.clear()
         t.SETTINGS.update({"A": {"target": 18.0, "enabled": True},
                            "B": {"target": 18.0, "enabled": True}})
-        t.AWAY["on"] = False
+        t.set_away(False)
         t.STATE.clear()
         t.LAST_LOG.clear()
         t.ROOM_FAILS.clear()
@@ -80,7 +80,7 @@ class ThermostatTests(unittest.TestCase):
         self.assertEqual(self.patches(), [("/devices/p1_1", False)])
 
     def test_away_mode_uses_away_temperature(self):
-        t.AWAY["on"] = True   # target 18 would heat at 15.0, away target 14 must not
+        t.set_away(True)   # target 18 would heat at 15.0, away target 14 must not
         self.run_room(ROOM_A, devices("s1_1", "p1_1", 15.0, False))
         self.assertEqual(self.patches(), [])
         self.run_room(ROOM_A, devices("s1_1", "p1_1", 13.0, False))
@@ -88,7 +88,7 @@ class ThermostatTests(unittest.TestCase):
 
     def test_away_mode_heats_disabled_rooms_and_the_ui_shows_it(self):
         t.SETTINGS["A"]["enabled"] = False
-        t.AWAY["on"] = True
+        t.set_away(True)
         self.run_room(ROOM_A, devices("s1_1", "p1_1", 10.0, False))
         self.assertEqual(self.patches(), [("/devices/p1_1", True)])
         room = [r for r in t.status_payload()["rooms"] if r["name"] == "A"][0]
@@ -96,7 +96,7 @@ class ThermostatTests(unittest.TestCase):
 
     def test_away_mode_can_leave_disabled_rooms_off(self):
         t.SETTINGS["A"]["enabled"] = False
-        t.AWAY["on"] = True
+        t.set_away(True)
         with mock.patch.object(t, "AWAY_INCLUDES_DISABLED", False):
             self.run_room(ROOM_A, devices("s1_1", "p1_1", 10.0, False))
             room = [r for r in t.status_payload()["rooms"] if r["name"] == "A"][0]
@@ -150,7 +150,7 @@ class OffPeakTests(unittest.TestCase):
         t.ROOMS[:] = [dict(ROOM_A), dict(ROOM_B)]
         t.SETTINGS.clear()
         t.SETTINGS.update({"A": {"target": 18.0, "enabled": True}, "B": {"target": 18.0, "enabled": True}})
-        t.AWAY["on"] = True
+        t.set_away(True)
         t.STATE.clear(); t.LAST_LOG.clear(); t.WAITING.clear(); t.ROOM_FAILS.clear()
         self.calls = []
         for p in (mock.patch.object(t, "OFFPEAK_SCHEDULES", t._parse_schedules([["20:45", "04:45"]])),
@@ -243,6 +243,76 @@ class ListDevicesTests(unittest.TestCase):
         self.assertEqual(sensors[0]["room"], "Hall")
         self.assertEqual([o["id"] for o in outlets], ["b_1"])
         self.assertTrue(outlets[0]["power_meter"])
+
+
+class GroupTests(unittest.TestCase):
+    """Groups (e.g. Main House and Gite): own away mode and own max_temp."""
+    def setUp(self):
+        self.main = {"name": "Living", "sensor": "s1_1", "heater": "p1_1", "target": 18.0, "group": "Main House"}
+        self.gite = {"name": "Gite room", "sensor": "s2_1", "heater": "p2_1", "target": 18.0, "group": "Gite"}
+        groups = [{"name": "Main House", "max_temp": 20.0}, {"name": "Gite", "max_temp": 21.0}]
+        for patch in (mock.patch.object(t, "GROUPS", groups),
+                      mock.patch.object(t, "ROOMS", [self.main, self.gite]),
+                      mock.patch.object(t, "AWAY", {}),
+                      mock.patch.object(t, "SETTINGS", {"Living": {"target": 18.0, "enabled": True},
+                                                        "Gite room": {"target": 18.0, "enabled": True}})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        t.STATE.clear()
+        t.LAST_LOG.clear()
+        self.calls = []
+        p1 = mock.patch.object(t, "api", lambda m, path, body=None: self.calls.append((m, path, body)))
+        p2 = mock.patch.object(t, "send_mail", lambda s, b: None)
+        p1.start(); p2.start()
+        self.addCleanup(p1.stop); self.addCleanup(p2.stop)
+
+    def patches(self):
+        return [(c[1], c[2][0]["attributes"]["isOn"]) for c in self.calls if c[0] == "PATCH"]
+
+    def test_each_group_has_its_own_max_temp(self):
+        self.assertEqual(t.clamp_target(25, "Main House"), 20.0)
+        self.assertEqual(t.clamp_target(25, "Gite"), 21.0)
+        self.assertEqual(t.clamp_target(25, "Unknown"), t.MAX_TEMP)
+
+    def test_saved_targets_are_capped_per_group(self):
+        import json
+        with open(t.SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"Living": {"target": 23.0}, "Gite room": {"target": 23.0}}, f)
+        t.load_settings()
+        self.assertEqual(t.SETTINGS["Living"]["target"], 20.0)
+        self.assertEqual(t.SETTINGS["Gite room"]["target"], 21.0)
+
+    def test_away_mode_only_affects_its_own_group(self):
+        t.set_away(True, "Gite")       # gite empty, main house lived in
+        # 15 degrees: the main house (target 18) heats, the gite (away 14) does not
+        t.control_room(self.main, devices("s1_1", "p1_1", 15.0, False), set())
+        t.control_room(self.gite, devices("s2_1", "p2_1", 15.0, False), set())
+        self.assertEqual(self.patches(), [("/devices/p1_1", True)])
+
+    def test_status_lists_groups_with_their_away_state_and_max(self):
+        t.set_away(True, "Gite")
+        st = t.status_payload()
+        self.assertEqual(st["groups"], [{"name": "Main House", "max": 20.0, "away": False},
+                                        {"name": "Gite", "max": 21.0, "away": True}])
+        self.assertTrue(st["away"])
+        self.assertEqual({r["name"]: (r["group"], r["max"]) for r in st["rooms"]},
+                         {"Living": ("Main House", 20.0), "Gite room": ("Gite", 21.0)})
+
+    def test_old_settings_with_one_away_switch_set_every_group(self):
+        import json
+        with open(t.SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"__away__": True}, f)
+        t.load_settings()
+        self.assertTrue(t.is_away("Main House") and t.is_away("Gite"))
+
+    def test_away_per_group_survives_a_restart(self):
+        t.set_away(False)
+        t.set_away(True, "Gite")
+        t.save_settings()
+        t.AWAY.clear()
+        t.load_settings()
+        self.assertTrue(t.is_away("Gite"))
+        self.assertFalse(t.is_away("Main House"))
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ It reads room temperature and humidity from **IKEA TIMMERFLOTTE** sensors and sw
 - **Total power draw** (⚡ in watts or kW), if your plugs have energy metering.
 - **Away mode**: one button sets every room to a frost-protection temperature (14 °C by default). Tap again to go back to your own targets. Optionally it heats only during your **off-peak hours** (heures creuses).
 - **Per-room on/off** switch.
+- **Groups** (optional), for example a main house and a gite. Rooms are shown under a heading per group, and each group has its **own away button** and can have its **own `max_temp`**. You can put the gite on away when there are no guests while the main house keeps heating normally.
 - **Fail-safe**: a silent, unreachable or broken sensor or plug switches that room's heating **off** and sends an e-mail (optional).
 - **One room failing never stops the others.**
 - **Responsive**: 2 cards per row on a phone, 3 on a tablet, 4 on a landscape iPad or desktop. Light and dark theme follow your device.
@@ -148,7 +149,8 @@ journalctl -u thermostat -f        # follow the log
 |---|---|---|
 | `title` | `"Heating"` | Page title and heading. |
 | `language` | `"en"` | `"en"` or `"nl"`. Applies to the interface and e-mails. |
-| `rooms` | required | List of `{ name, sensor, heater, target }`. Names must be unique. |
+| `rooms` | required | List of `{ name, sensor, heater, target, group }`. Names must be unique. `group` is optional. |
+| `groups` | none | List of `{ name, max_temp }`, in display order. Each group gets its own heading and away button. `max_temp` is optional (defaults to the global one). See below. |
 | `outdoor_sensor` | none | Sensor ID shown next to the title (display only, never controls heating). |
 | `away_temp` | `14.0` | Target for every room in away mode. |
 | `away_includes_disabled_rooms` | `true` | Whether away mode also heats rooms you switched off (frost protection). |
@@ -172,6 +174,27 @@ journalctl -u thermostat -f        # follow the log
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `MAIL_TO` | Optional e-mail alerts. For Gmail use an app password. Leave `SMTP_USER` empty to disable mail. |
 
 Targets and on/off switches set in the web UI are stored in `settings.json`, keyed by **room name**. Renaming a room therefore resets it to the `target` from `config.json`.
+
+## Groups
+
+Split the rooms into groups, for example a main house and a gite:
+
+```json
+"groups": [
+  { "name": "Main House", "max_temp": 20.0 },
+  { "name": "Gite",       "max_temp": 21.0 }
+],
+"rooms": [
+  { "name": "Living room", "sensor": "…_1", "heater": "…_1", "target": 18.0, "group": "Main House" },
+  { "name": "Guest room",  "sensor": "…_1", "heater": "…_1", "target": 18.0, "group": "Gite" }
+]
+```
+
+- Each group gets a heading with its own **Away mode** button. Away mode for one group doesn't affect the others. `away_temp` and the off-peak hours are shared.
+- Each group's `max_temp` caps the targets in that group: `+` flashes red at that limit.
+- `max_heaters_on` still counts all heaters together (one main breaker).
+- Without `groups` everything works as before: no headings, one away button for the whole house.
+- Away mode is saved per group in `settings.json`. An older `settings.json` with a single away switch applies it to every group.
 
 ## Off-peak hours in away mode
 
@@ -207,9 +230,9 @@ The web interface has **no login**. Keep it on your home network. To reach it fr
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/status` | `{ away, outdoor, total_power, rooms: [{ name, temp, humidity, heater_on, problem, target, enabled, power }] }` |
+| `GET /api/status` | `{ away, groups: [{ name, max, away }], outdoor, total_power, rooms: [{ name, group, max, temp, humidity, heater_on, problem, target, enabled, power }] }`. `away` is true if any group is away. |
 | `POST /api/set` | `{ "name": "Living room", "target": 19.5 }` and/or `{ "name": "…", "enabled": false }` |
-| `POST /api/set` | `{ "away": true }` switches away mode on or off |
+| `POST /api/set` | `{ "away": true }` switches away mode on or off for every group; `{ "away": true, "group": "Gite" }` for one group |
 
 ## Troubleshooting
 
