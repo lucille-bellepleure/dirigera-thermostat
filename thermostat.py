@@ -575,6 +575,11 @@ PAGE = """<!doctype html>
   .dctrl button { width:64px; height:64px; border:0; border-radius:50%; background:var(--btn); color:var(--text); font-size:2rem; cursor:pointer; }
   .dctrl button:active { transform:scale(.94); }
   #dval { font-size:2.4rem; font-weight:300; }
+  /* Flash red when + or − would go past max_temp / min_temp */
+  @keyframes limitflash { 0%,60% { background:var(--bad); color:#fff; } 100% { background:var(--btn); color:var(--text); } }
+  @keyframes limittext { 0%,60% { color:var(--bad); } 100% { color:var(--text); } }
+  .dctrl button.limit { animation:limitflash .7s ease-out; }
+  #dval.limit { animation:limittext .7s ease-out; }
   #foot { text-align:center; margin-top:16px; color:var(--muted); font-size:.8rem; }
   #away { position:fixed; left:0; right:0; margin:0 auto; bottom:calc(16px + env(safe-area-inset-bottom));
           width:56px; height:56px; border:0; border-radius:50%; background:var(--card); color:var(--muted);
@@ -704,11 +709,24 @@ function hideDock() {
   render();
 }
 
+function flashLimit(button) {
+  for (const el of [button, document.getElementById("dval")]) {
+    el.classList.remove("limit");
+    void el.offsetWidth;            // restart the animation on repeated taps
+    el.classList.add("limit");
+  }
+}
+
 function nudge(delta) {
   const r = selectedRoom();
   if (!r) return;
   resetHide();
-  change(r, { target: r.target + delta });
+  const next = r.target + delta;
+  if (next > MAX + 0.01 || next < MIN - 0.01) {      // already at the limit: flash, don't change
+    flashLimit(document.getElementById(delta > 0 ? "dplus" : "dmin"));
+    return;
+  }
+  change(r, { target: next });
 }
 
 document.getElementById("dmin").onclick = () => nudge(-0.5);
