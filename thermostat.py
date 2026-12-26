@@ -116,7 +116,7 @@ TEXT = STRINGS[LANG]
 
 WEB_PORT = int(CFG.get("web_port", 8080))
 MIN_TEMP = float(CFG.get("min_temp", 5.0))        # lowest target selectable in the UI
-MAX_TEMP = float(CFG.get("max_temp", 25.0))       # highest target selectable in the UI
+MAX_TEMP = float(CFG.get("max_temp", 20.0))       # highest target allowed (UI, API, saved settings)
 AWAY_TEMP = float(CFG.get("away_temp", 14.0))     # target for every room in away mode
 # In away mode, also heat rooms you switched off in the UI (frost protection)? Set false to keep them off.
 AWAY_INCLUDES_DISABLED = bool(CFG.get("away_includes_disabled_rooms", True))

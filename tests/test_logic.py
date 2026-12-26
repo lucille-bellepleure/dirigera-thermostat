@@ -135,6 +135,15 @@ class ThermostatTests(unittest.TestCase):
         self.assertEqual(t.clamp_target(99), t.MAX_TEMP)
         self.assertEqual(t.clamp_target(-5), t.MIN_TEMP)
 
+    def test_max_temp_is_20_and_saved_targets_above_it_are_lowered(self):
+        self.assertEqual(t.MAX_TEMP, 20.0)
+        import json
+        with open(t.SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"A": {"target": 24.0}, "B": {"target": 19.5}}, f)
+        t.load_settings()
+        self.assertEqual(t.SETTINGS["A"]["target"], 20.0)
+        self.assertEqual(t.SETTINGS["B"]["target"], 19.5)
+
 
 class OffPeakTests(unittest.TestCase):
     def setUp(self):

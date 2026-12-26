@@ -112,6 +112,7 @@ Edit `config.json`: one entry per room with the `sensor` ID, the `heater` (plug)
 {
   "title": "My Home",
   "language": "en",
+  "max_temp": 20.0,
   "away_temp": 14.0,
   "outdoor_sensor": "…_1",
   "rooms": [
@@ -157,7 +158,7 @@ journalctl -u thermostat -f        # follow the log
 | `check_interval` | `15` | Seconds between checks. A change in the web UI is applied immediately. |
 | `hysteresis` | `0.5` | On below `target − h`, off above `target + h`. |
 | `stale_minutes` | `120` | A sensor silent for longer than this is distrusted (fail-safe). |
-| `min_temp` / `max_temp` | `5` / `25` | Limits for targets in the UI. |
+| `min_temp` / `max_temp` | `5` / `20` | Lowest and highest target. Nobody can set a room above `max_temp` in the web UI, and higher saved targets are lowered to it at start-up. |
 | `web_port` | `8080` | Port of the web interface. |
 | `hub_fail_mail_after` | `10` | E-mail after this many failed hub contacts in a row. |
 | `room_fail_mail_after` | `10` | E-mail after this many failing rounds for one room. |

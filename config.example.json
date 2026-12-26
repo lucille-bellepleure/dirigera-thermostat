@@ -1,6 +1,7 @@
 {
   "title": "My Home",
   "language": "en",
+  "max_temp": 20.0,
   "away_temp": 14.0,
   "check_interval": 15,
   "outdoor_sensor": "REPLACE-WITH-OUTDOOR-SENSOR-ID_1",
