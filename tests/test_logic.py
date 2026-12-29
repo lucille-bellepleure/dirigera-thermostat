@@ -315,5 +315,59 @@ class GroupTests(unittest.TestCase):
         self.assertFalse(t.is_away("Main House"))
 
 
+class BoostTests(unittest.TestCase):
+    """Temporary target: e.g. 20 degrees for 30 minutes, then back to the normal target."""
+    def setUp(self):
+        t.ROOMS[:] = [dict(ROOM_A), dict(ROOM_B)]
+        t.SETTINGS.clear()
+        t.SETTINGS.update({"A": {"target": 16.0, "enabled": True}, "B": {"target": 16.0, "enabled": True}})
+        t.set_away(False)
+        t.STATE.clear(); t.LAST_LOG.clear()
+        self.calls = []
+        for p in (mock.patch.object(t, "api", lambda m, path, body=None: self.calls.append((m, path, body))),
+                  mock.patch.object(t, "send_mail", lambda s, b: None)):
+            p.start(); self.addCleanup(p.stop)
+
+    def patches(self):
+        return [(c[1], c[2][0]["attributes"]["isOn"]) for c in self.calls if c[0] == "PATCH"]
+
+    def test_boost_raises_the_target_while_it_runs(self):
+        t.start_boost("A", 20.0, 30)
+        t.control_room(ROOM_A, devices("s1_1", "p1_1", 17.0, False), set())   # 17 < 20: heat
+        self.assertEqual(self.patches(), [("/devices/p1_1", True)])
+        self.assertEqual(t.SETTINGS["A"]["target"], 16.0)                     # normal target kept
+
+    def test_expired_boost_goes_back_to_the_normal_target(self):
+        t.start_boost("A", 20.0, 30)
+        with mock.patch.object(t.time, "time", lambda: 10**12):              # far in the future
+            t.expire_boosts()
+        self.assertNotIn("boost", t.SETTINGS["A"])
+        t.control_room(ROOM_A, devices("s1_1", "p1_1", 17.0, True), set())    # 17 > 16.5: off
+        self.assertEqual(self.patches(), [("/devices/p1_1", False)])
+
+    def test_boost_respects_max_temp(self):
+        t.start_boost("A", 30.0, 30)
+        self.assertEqual(t.SETTINGS["A"]["boost"]["target"], t.MAX_TEMP)
+
+    def test_away_mode_cancels_boost(self):
+        t.start_boost("A", 20.0, 30)
+        t.set_away(True)
+        self.assertNotIn("boost", t.SETTINGS["A"])
+
+    def test_boost_survives_a_restart_but_an_expired_one_does_not(self):
+        t.start_boost("A", 19.0, 60)
+        t.SETTINGS["B"]["boost"] = {"target": 19.0, "until": 1.0, "minutes": 30}   # long gone
+        t.save_settings()
+        t.load_settings()
+        self.assertEqual(t.SETTINGS["A"]["boost"]["target"], 19.0)
+        self.assertNotIn("boost", t.SETTINGS["B"])
+
+    def test_status_shows_normal_target_and_boost(self):
+        t.start_boost("A", 20.0, 30)
+        room = [r for r in t.status_payload()["rooms"] if r["name"] == "A"][0]
+        self.assertEqual(room["target"], 16.0)
+        self.assertEqual((room["boost"]["target"], room["boost"]["minutes"]), (20.0, 30))
+
+
 if __name__ == "__main__":
     unittest.main()

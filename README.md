@@ -28,6 +28,7 @@ It reads room temperature and humidity from **IKEA TIMMERFLOTTE** sensors and sw
 - **Live temperature and humidity** per room, plus an optional **outdoor sensor** next to the title.
 - **Heating indicator**: a card turns amber while its heater is on.
 - **Total power draw** (⚡ in watts or kW), if your plugs have energy metering.
+- **Timer (boost)**: under the `−`/`+` in the dock, pick *30 min*, *1 h*, *2 h* or *3 h* to hold the temperature shown for that long, e.g. 20 °C for 30 minutes. After that the room goes back to its normal target. *Always* stops the timer. The card shows `⏱ 20.0° until 14:35`. A boost can't go past `max_temp`, it survives a restart, and away mode cancels it.
 - **Away mode**: one button sets every room to a frost-protection temperature (14 °C by default). Tap again to go back to your own targets. Optionally it heats only during your **off-peak hours** (heures creuses).
 - **Per-room on/off** switch.
 - **Groups** (optional), for example a main house and a gite. Rooms are shown under a heading per group, and each group has its **own away button** and can have its **own `max_temp`**. You can put the gite on away when there are no guests while the main house keeps heating normally.
@@ -156,6 +157,7 @@ journalctl -u thermostat -f        # follow the log
 | `away_includes_disabled_rooms` | `true` | Whether away mode also heats rooms you switched off (frost protection). |
 | `offpeak_hours` | none | Off-peak windows, optionally per season (local time, may cross midnight). See below. |
 | `away_peak_temp` | `8.0` | Frost floor in away mode outside the off-peak windows. |
+| `boost_minutes` | `[30, 60, 120, 180]` | Durations (minutes) offered for a temporary target in the dock. |
 | `max_heaters_on` | `0` | Maximum heaters on at the same time (`0` = no limit). Protects your main breaker. |
 | `check_interval` | `15` | Seconds between checks. A change in the web UI is applied immediately. |
 | `hysteresis` | `0.5` | On below `target − h`, off above `target + h`. |
@@ -230,8 +232,9 @@ The web interface has **no login**. Keep it on your home network. To reach it fr
 
 | Endpoint | Description |
 |---|---|
-| `GET /api/status` | `{ away, groups: [{ name, max, away }], outdoor, total_power, rooms: [{ name, group, max, temp, humidity, heater_on, problem, target, enabled, power }] }`. `away` is true if any group is away. |
+| `GET /api/status` | `{ away, groups: [{ name, max, away }], outdoor, total_power, now, rooms: [{ name, group, max, temp, humidity, heater_on, problem, target, boost, enabled, power }] }`. `away` is true if any group is away. `target` is the normal target; `boost` is `null` or `{ target, until, minutes }` (`until` in epoch seconds, compare with `now`). |
 | `POST /api/set` | `{ "name": "Living room", "target": 19.5 }` and/or `{ "name": "…", "enabled": false }` |
+| `POST /api/set` | `{ "name": "…", "boost": 20, "minutes": 30 }` starts (or restarts) a timer; `{ "name": "…", "boost": 20.5 }` changes the temperature of the running one; `{ "name": "…", "boost": null }` stops it |
 | `POST /api/set` | `{ "away": true }` switches away mode on or off for every group; `{ "away": true, "group": "Gite" }` for one group |
 
 ## Troubleshooting

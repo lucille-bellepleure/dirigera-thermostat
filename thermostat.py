@@ -71,6 +71,7 @@ STRINGS = {
         "m_fail_s": "Heating {name}: keeps failing",
         "m_fail_b": "{name} has failed {n} rounds in a row:\n{err}\n\nThe other rooms keep running.",
         "m_fixed_b": "{name} no longer reports errors.",
+        "forever": "Always", "until": "until {time}", "then": "then {temp}°", "min": "min", "hour": "h",
     },
     "nl": {
         "away_bar": "Weg-modus: alle kamers op {temp}°",
@@ -90,6 +91,7 @@ STRINGS = {
         "m_fail_s": "Verwarming {name}: blijft fouten geven",
         "m_fail_b": "{name} geeft al {n} rondes na elkaar een fout:\n{err}\n\nDe andere kamers worden gewoon verder geregeld.",
         "m_fixed_b": "{name} geeft geen fouten meer.",
+        "forever": "Altijd", "until": "tot {time}", "then": "daarna {temp}°", "min": "min", "hour": "u",
     },
 }
 
@@ -128,6 +130,9 @@ AWAY_INCLUDES_DISABLED = bool(CFG.get("away_includes_disabled_rooms", True))
 AWAY_PEAK_TEMP = float(CFG.get("away_peak_temp", 8.0))
 # Maximum number of heaters on at the same time (0 = no limit). Protects your main breaker.
 MAX_HEATERS_ON = int(CFG.get("max_heaters_on", 0))
+# Durations (minutes) offered for a temporary target ("boost"): e.g. 20° for 30 minutes,
+# after which the room goes back to its normal target.
+BOOST_MINUTES = [int(m) for m in CFG.get("boost_minutes", [30, 60, 120, 180]) if int(m) > 0]
 
 
 def _hm(text):
@@ -258,7 +263,7 @@ CTX.verify_mode = ssl.CERT_NONE   # the hub uses a self-signed certificate
 
 LOCK = threading.Lock()
 WAKE = threading.Event()   # lets the loop react immediately when you change something in the UI
-SETTINGS = {}              # room name -> {"target": float, "enabled": bool}
+SETTINGS = {}              # room name -> {"target": float, "enabled": bool, "boost"?: {"target", "until", "minutes"}}
 STATE = {}                 # room name -> last measured state
 AWAY = {}                  # group name -> away mode on (rooms of that group at AWAY_TEMP)
 OUTDOOR = {"temp": None, "humidity": None}
@@ -297,6 +302,10 @@ def set_away(on, group=None):
     names = [group] if group is not None else [g["name"] for g in GROUPS] + [""]
     for name in names:
         AWAY[name] = bool(on)
+    if on:   # away mode wins: a running boost is cancelled, so it doesn't come back afterwards
+        for room in ROOMS:
+            if group_of(room) in names:
+                SETTINGS.get(room["name"], {}).pop("boost", None)
 
 
 def room_by_name(name):
@@ -323,6 +332,14 @@ def load_settings():
             "target": clamp_target(s.get("target", room["target"]), group_of(room)),
             "enabled": bool(s.get("enabled", True)),
         }
+        b = s.get("boost")
+        try:
+            if b and float(b["until"]) > time.time():
+                SETTINGS[room["name"]]["boost"] = {
+                    "target": clamp_target(b["target"], group_of(room)),
+                    "until": float(b["until"]), "minutes": int(b.get("minutes", 0))}
+        except (KeyError, TypeError, ValueError):
+            pass
     away = saved.get("__away__", False)
     if isinstance(away, dict):          # per group
         set_away(False)
@@ -342,6 +359,38 @@ def save_settings():
 def set_state(name, **kw):
     with LOCK:
         STATE.setdefault(name, {}).update(kw, updated=time.time())
+
+
+# ---------- boost (temporary target) ----------
+def active_boost(name, now=None):
+    """The running boost of a room, or None. Call with LOCK held."""
+    b = SETTINGS.get(name, {}).get("boost")
+    return b if b and b["until"] > (now or time.time()) else None
+
+
+def effective_target(name):
+    """Target that applies right now (boost if one is running). Call with LOCK held."""
+    b = active_boost(name)
+    return b["target"] if b else SETTINGS[name]["target"]
+
+
+def start_boost(name, target, minutes):
+    """Temporary target for this room for `minutes`. Call with LOCK held."""
+    room = room_by_name(name)
+    SETTINGS[name]["boost"] = {"target": clamp_target(target, group_of(room)),
+                               "until": time.time() + float(minutes) * 60, "minutes": int(minutes)}
+
+
+def expire_boosts():
+    """Removes boosts that have run out, so the room goes back to its normal target."""
+    now = time.time()
+    with LOCK:
+        ended = [n for n, s in SETTINGS.items() if s.get("boost") and s["boost"]["until"] <= now]
+        for name in ended:
+            del SETTINGS[name]["boost"]
+            log(f"{name}: boost ended, back to {SETTINGS[name]['target']:.1f}°C")
+        if ended:
+            save_settings()
 
 
 # ---------- hub ----------
@@ -410,6 +459,8 @@ def control_room(room, devices, alerted, limit=None):
     name = room["name"]
     with LOCK:
         cfg = dict(SETTINGS[name])
+        cfg["target"] = effective_target(name)
+        boosted = active_boost(name) is not None
         away = is_away(group_of(room))
     if away:
         cfg["target"] = away_target()
@@ -482,7 +533,8 @@ def control_room(room, devices, alerted, limit=None):
     snapshot = (round(temp, 1), target, is_on)
     if LAST_LOG.get(name) != snapshot:   # log only when something changed
         LAST_LOG[name] = snapshot
-        log(f"{name}: {temp:.1f}°C (target {target:.1f}{' away' if away else ''}) "
+        log(f"{name}: {temp:.1f}°C (target {target:.1f}{' away' if away else ''}"
+            f"{' boost' if boosted and not away else ''}) "
             f"heating {'on' if is_on else 'off'}")
     if want != is_on:
         set_heater(room, want)
@@ -531,6 +583,7 @@ def thermostat_loop():
     hub_mailed = False
 
     while True:
+        expire_boosts()
         try:
             run_once(alerted)
             hub_failures = 0
@@ -557,12 +610,13 @@ DEMO_WATTS = [1500, 1000, 1200, 1200, 2000, 800]
 def demo_loop():
     OUTDOOR.update(temp=3.4, humidity=87)
     while True:
+        expire_boosts()
         with LOCK:
             for i, room in enumerate(ROOMS):
                 away = is_away(group_of(room))
                 s = SETTINGS[room["name"]]
                 enabled = s["enabled"] or (away and AWAY_INCLUDES_DISABLED)
-                goal = away_target() if away else s["target"]
+                goal = away_target() if away else effective_target(room["name"])
                 temp = DEMO_TEMPS[i % len(DEMO_TEMPS)]
                 on = enabled and temp < goal
                 STATE.setdefault(room["name"], {}).update(
@@ -594,7 +648,7 @@ PAGE = """<!doctype html>
   }
   * { box-sizing: border-box; }
   body { margin:0; padding:16px; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; }
-  body { padding-bottom:140px; }
+  body { padding-bottom:220px; }
   h1 { font-size:1.3rem; margin:4px 0 16px; text-align:center; }
   .grid { display:grid; gap:10px; max-width:1200px; margin:0 auto; grid-template-columns:repeat(2,1fr); }
   .group { max-width:1200px; margin:0 auto 18px; }
@@ -639,6 +693,12 @@ PAGE = """<!doctype html>
   .dctrl button { width:64px; height:64px; border:0; border-radius:50%; background:var(--btn); color:var(--text); font-size:2rem; cursor:pointer; }
   .dctrl button:active { transform:scale(.94); }
   #dval { font-size:2.4rem; font-weight:300; }
+  .chips { display:flex; flex-wrap:wrap; justify-content:center; gap:8px; margin-top:12px; }
+  .chips button { border:0; border-radius:16px; padding:7px 13px; background:var(--btn); color:var(--text); font-size:.9rem; cursor:pointer; }
+  .chips button.on { background:var(--accent); color:#fff; }
+  .chips button:active { transform:scale(.94); }
+  #dinfo { text-align:center; color:var(--accent); font-weight:600; font-size:.85rem; min-height:1.2em; margin-top:8px; }
+  .boost { font-size:.8rem; font-weight:600; margin-top:2px; }
   /* Flash red when + or − would go past max_temp / min_temp */
   @keyframes limitflash { 0%,60% { background:var(--bad); color:#fff; } 100% { background:var(--btn); color:var(--text); } }
   @keyframes limittext { 0%,60% { color:var(--bad); } 100% { color:var(--text); } }
@@ -657,7 +717,7 @@ PAGE = """<!doctype html>
 
   /* Tablet / small screen: 3 columns, bigger cards */
   @media (min-width:700px) {
-    body { padding:24px; padding-bottom:160px; }
+    body { padding:24px; padding-bottom:240px; }
     h1 { font-size:1.6rem; margin-bottom:22px; }
     .grid { grid-template-columns:repeat(3,1fr); gap:16px; }
     .card { padding:18px 20px; border-radius:18px; }
@@ -691,11 +751,16 @@ PAGE = """<!doctype html>
 <div id="dock">
   <div id="dname"></div>
   <div class="dctrl"><button id="dmin">−</button><span id="dval"></span><button id="dplus">+</button></div>
+  <div class="chips" id="dchips"></div>
+  <div id="dinfo"></div>
 </div>
 <script>
 const T = __T__;
 const MIN = __MIN__, MAX = __MAX__;
+const BOOSTS = __BOOSTS__;   // minutes offered for a temporary target
 let data = [];
+let clockSkew = 0;           // server time minus this device's time (seconds)
+let openTarget = null;       // normal target of the selected room when the dock opened
 let selected = null, hideTimer = null;
 let away = false;          // any group away (one-house setups: the whole house)
 let groups = [];           // [{name, max, away}]
@@ -715,6 +780,16 @@ function humHtml(h) {
   if (h === null || h === undefined) return "";
   const cls = h < 40 ? "low" : (h <= 60 ? "ok" : "high");
   return '<span class="hum ' + cls + '">' + Math.round(h) + '%</span>';
+}
+
+function shown(r) { return r.boost ? r.boost.target : r.target; }   // target that applies now
+
+function clock(until) {      // server epoch seconds -> "14:35" on this device
+  return new Date((until - clockSkew) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function durLabel(m) {
+  return m < 60 ? m + " " + T.min : (m / 60).toLocaleString() + " " + T.hour;
 }
 
 function single() {          // no groups configured: one house, one away button at the bottom
@@ -737,6 +812,7 @@ function makeCard(r) {
     '<button class="pwr ' + (r.enabled ? "on" : "") + '" title="' + label + '" aria-label="' + label + '">' + POWER_SVG + '</button>' +
     '</span></div>' +
     '<div class="now">' + fmt(r.temp) + '° ' + humHtml(r.humidity) + '</div>' +
+    (r.boost ? '<div class="boost">⏱ ' + fmt(r.boost.target) + '° ' + T.until.replace("{time}", clock(r.boost.until)) + '</div>' : '') +
     '<div class="problem"></div>';
   card.querySelector(".name").textContent = r.name;
   card.querySelector(".problem").textContent = r.problem || "";
@@ -789,7 +865,19 @@ function renderDock() {
   const r = selectedRoom();
   if (r) {
     document.getElementById("dname").textContent = r.name;
-    document.getElementById("dval").textContent = fmt(r.target) + "°";
+    document.getElementById("dval").textContent = fmt(shown(r)) + "°";
+    const chips = document.getElementById("dchips");
+    chips.innerHTML = "";
+    for (const m of [0].concat(BOOSTS)) {          // 0 = "Always" (normal target, no timer)
+      const b = document.createElement("button");
+      b.textContent = m ? durLabel(m) : T.forever;
+      b.className = (r.boost ? r.boost.minutes === m : m === 0) ? "on" : "";
+      b.onclick = () => pickTimer(m);
+      chips.appendChild(b);
+    }
+    document.getElementById("dinfo").textContent = r.boost
+      ? T.until.replace("{time}", clock(r.boost.until)) + ", " + T.then.replace("{temp}", fmt(r.target))
+      : "";
   }
 }
 
@@ -802,6 +890,7 @@ function selectRoom(name) {
   const room = data.find(r => r.name === name);
   if (!room || groupAway(room.group)) return;   // nothing to adjust in away mode
   selected = name;
+  openTarget = room.target;
   render();
   document.getElementById("dock").classList.add("show");
   resetHide();
@@ -826,12 +915,30 @@ function nudge(delta) {
   const r = selectedRoom();
   if (!r) return;
   resetHide();
-  const next = r.target + delta;
+  const next = shown(r) + delta;
   if (next > (r.max ?? MAX) + 0.01 || next < MIN - 0.01) {      // already at the limit: flash, don't change
     flashLimit(document.getElementById(delta > 0 ? "dplus" : "dmin"));
     return;
   }
-  change(r, { target: next });
+  if (r.boost) change(r, { boost: next }, { boost: Object.assign({}, r.boost, { target: next }) });
+  else change(r, { target: next });
+}
+
+function pickTimer(minutes) {
+  // Always: stop the boost, back to the normal target.
+  // A duration: the temperature shown now holds for that long. If you first pressed + under
+  // "Always", the normal target goes back to what it was when you opened the dock.
+  const r = selectedRoom();
+  if (!r) return;
+  resetHide();
+  if (!minutes) {
+    if (r.boost) change(r, { boost: null });
+    return;
+  }
+  const temp = shown(r);
+  const base = r.boost ? r.target : openTarget;
+  change(r, { boost: temp, minutes: minutes, target: base },
+         { target: base, boost: { target: temp, minutes: minutes, until: Date.now() / 1000 + clockSkew + minutes * 60 } });
 }
 
 document.getElementById("dmin").onclick = () => nudge(-0.5);
@@ -842,8 +949,9 @@ document.addEventListener("click", (e) => {
   else if (!e.target.closest(".card")) hideDock();
 });
 
-async function change(room, patch) {
-  Object.assign(room, patch);
+async function change(room, patch, local) {
+  // patch: sent to the server; local: applied to the card right away (defaults to patch)
+  Object.assign(room, local || patch);
   if (patch.target !== undefined) room.target = Math.max(MIN, Math.min(room.max ?? MAX, room.target));
   render();
   try {
@@ -879,6 +987,7 @@ async function load() {
   try {
     const r = await fetch("api/status");
     const j = await r.json();
+    if (j.now) clockSkew = j.now - Date.now() / 1000;
     const w = j.total_power || 0;
     document.getElementById("power").textContent =
       "⚡ " + (w >= 1000 ? (w / 1000).toFixed(1).replace(".", ",") + " kW" : Math.round(w) + " W");
@@ -942,7 +1051,8 @@ def status_payload():
                 "humidity": st.get("humidity"),
                 "heater_on": st.get("heater_on", False),
                 "problem": st.get("problem"),
-                "target": SETTINGS[name]["target"],
+                "target": SETTINGS[name]["target"],          # normal target
+                "boost": dict(active_boost(name)) if active_boost(name) else None,
                 # effective state: in away mode a switched-off room may still heat
                 "enabled": SETTINGS[name]["enabled"] or (is_away(group) and AWAY_INCLUDES_DISABLED),
                 # only count power while the plug is really on
@@ -952,6 +1062,7 @@ def status_payload():
         groups = [{"name": g["name"], "max": g["max_temp"], "away": is_away(g["name"])}
                   for g in GROUPS if any(group_of(r) == g["name"] for r in ROOMS)]
         return {"away": any(g["away"] for g in groups), "groups": groups, "outdoor": dict(OUTDOOR),
+                "now": time.time(),
                 "total_power": total, "away_text": away_text(), "rooms": out}
 
 
@@ -961,7 +1072,8 @@ def render_page():
                 .replace("__TITLE__", html.escape(TITLE))
                 .replace("__LANG__", LANG)
                 .replace("__MIN__", str(MIN_TEMP))
-                .replace("__MAX__", str(MAX_TEMP)))
+                .replace("__MAX__", str(MAX_TEMP))
+                .replace("__BOOSTS__", json.dumps(BOOST_MINUTES)))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1013,6 +1125,18 @@ class Handler(BaseHTTPRequestHandler):
                     SETTINGS[name]["target"] = clamp_target(body["target"], group_of(room_by_name(name)))
                 if "enabled" in body:
                     SETTINGS[name]["enabled"] = bool(body["enabled"])
+                if "boost" in body:
+                    # {"boost": 20, "minutes": 30} starts (or restarts) a boost,
+                    # {"boost": 20.5} changes the temperature of the running one, {"boost": null} stops it
+                    if body["boost"] is None:
+                        SETTINGS[name].pop("boost", None)
+                    elif body.get("minutes"):
+                        start_boost(name, body["boost"], body["minutes"])
+                    elif active_boost(name):
+                        SETTINGS[name]["boost"]["target"] = clamp_target(
+                            body["boost"], group_of(room_by_name(name)))
+                    else:
+                        return self._send(400, '{"error":"no boost running: give minutes"}')
                 save_settings()
             log(f"Web: {name} -> {SETTINGS[name]}")
             WAKE.set()   # let the thermostat react right away
