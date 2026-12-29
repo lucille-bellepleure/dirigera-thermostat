@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-dirigera-thermostat: a per-room thermostat for the IKEA DIRIGERA hub,
+Thermostate: a per-room thermostat for the IKEA DIRIGERA hub,
 with a small web interface. Standard library only, no pip install needed.
 
   python3 thermostat.py --demo      -> web UI with fake data (no hub needed)

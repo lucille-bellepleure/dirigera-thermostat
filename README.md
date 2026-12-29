@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-# dirigera-thermostat
+# Thermostate
 
 A small per-room thermostat for the **IKEA DIRIGERA** hub, with a phone-friendly web interface.
 
@@ -85,8 +85,8 @@ Every 15 seconds the script reads all devices from the hub. For each room it com
 ### 1. Try the interface without any hardware
 
 ```bash
-git clone https://github.com/<you>/dirigera-thermostat.git
-cd dirigera-thermostat
+git clone https://github.com/<you>/thermostate.git
+cd thermostate
 python3 thermostat.py --demo
 ```
 
