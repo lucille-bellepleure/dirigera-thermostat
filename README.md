@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
+    <img src="docs/logo-light.png" width="600" alt="THERMOSTATE">
+  </picture>
+</p>
+
 # dirigera-thermostat
 
 A small per-room thermostat for the **IKEA DIRIGERA** hub, with a phone-friendly web interface.
@@ -260,6 +267,7 @@ config.example.json      example rooms and options
 .env.example             example secrets
 tools/get_token.py       get an access token from the hub
 tools/list_devices.py    list sensors and plugs with their IDs
+static/                  logo layers for the web interface (letters + rainbow-shadow mask, light/dark)
 tests/test_logic.py      unit tests with a fake hub
 deploy/thermostat.service  systemd unit
 docs/screenshots/        images used in this README

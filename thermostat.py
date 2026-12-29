@@ -713,12 +713,31 @@ PAGE = """<!doctype html>
   #away:active { transform:scale(.94); }
   #awaybar { display:none; text-align:center; margin:-6px 0 14px; color:var(--accent); font-weight:600; font-size:.9rem; }
   #power { text-align:center; color:var(--muted); font-size:.95rem; margin:-8px 0 14px; }
+  /* The THERMOSTATE logo, made like the mplur.io one: letters on top, the 3D shadow as a mask
+     over a slowly drifting rainbow. One pair of images per theme (static/logo-*-{light,dark}.png). */
+  h1.brand { display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:4px 10px; }
+  .logo { position:relative; display:inline-block; width:min(100%, 380px); aspect-ratio:900 / 65; }
+  .logo::before, .logo::after { content:''; position:absolute; inset:0; }
+  .logo::before {
+    background:linear-gradient(90deg, #ff4d4d, #ff9f1a, #ffe14d, #3ddc84, #36c5ff, #7c6cff, #e65cff, #ff4d4d) 0 0 / 200% 100%;
+    -webkit-mask:url('static/logo-shadow-light.png') center / contain no-repeat;
+    mask:url('static/logo-shadow-light.png') center / contain no-repeat;
+    animation:rainbow 14s linear infinite;
+  }
+  .logo::after { background:url('static/logo-letters-light.png') center / contain no-repeat; }
+  @media (prefers-color-scheme: dark) {
+    .logo::before { -webkit-mask-image:url('static/logo-shadow-dark.png'); mask-image:url('static/logo-shadow-dark.png'); }
+    .logo::after { background-image:url('static/logo-letters-dark.png'); }
+  }
+  @keyframes rainbow { to { background-position:-200% 0; } }
+  @media (prefers-reduced-motion: reduce) { .logo::before { animation:none; } }
   #outdoor { font-size:.75em; font-weight:400; color:var(--muted); margin-left:6px; white-space:nowrap; }
 
   /* Tablet / small screen: 3 columns, bigger cards */
   @media (min-width:700px) {
     body { padding:24px; padding-bottom:240px; }
     h1 { font-size:1.6rem; margin-bottom:22px; }
+    .logo { width:460px; }
     .grid { grid-template-columns:repeat(3,1fr); gap:16px; }
     .card { padding:18px 20px; border-radius:18px; }
     .name { font-size:1.2rem; }
@@ -742,7 +761,7 @@ PAGE = """<!doctype html>
 </style>
 </head>
 <body>
-<h1>__TITLE__ <span id="outdoor"></span></h1>
+<h1 class="brand"><span class="logo" role="img" aria-label="__TITLE__"></span><span id="outdoor"></span></h1>
 <div id="power"></div>
 <div id="awaybar">__AWAYBAR__</div>
 <div id="groups"></div>
@@ -1076,6 +1095,9 @@ def render_page():
                 .replace("__BOOSTS__", json.dumps(BOOST_MINUTES)))
 
 
+STATIC_FILES = {f"logo-{part}-{theme}.png" for part in ("letters", "shadow") for theme in ("light", "dark")}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -1090,7 +1112,19 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
+        if self.path.startswith("/static/") and self.path[8:] in STATIC_FILES:
+            try:
+                with open(os.path.join(BASE_DIR, "static", self.path[8:]), "rb") as f:
+                    raw = f.read()
+            except OSError:
+                return self._send(404, "{}")
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers()
+            self.wfile.write(raw)
+        elif self.path in ("/", "/index.html"):
             self._send(200, render_page(), "text/html")
         elif self.path == "/api/status":
             self._send(200, json.dumps(status_payload()))
